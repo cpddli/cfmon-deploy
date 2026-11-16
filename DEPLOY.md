@@ -4,6 +4,19 @@
 
 ---
 
+## 想最省事？一键部署（推荐新账号）
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cpddli/cfmon-deploy)
+
+授权 → 选仓库 → 提示绑定时新建一个名为 `cfmon` 的 D1 数据库 → Deploy → 打开分配到的 `*.workers.dev` 地址。
+
+**第一次打开会让你设置管理密码**，表结构也会自动创建，所以不用跑 SQL、也不用配 secret。
+想用自己的域名，事后在 Cloudflare 后台给这个 Worker 加 Custom Domain 即可。
+
+下面是完全手动的方式，想自己掌控（自定义域名写进配置、Git 推送自动部署）时再用，两者结果一样。
+
+---
+
 ## 0. 准备：装 Node.js
 
 需要 **Node.js 20+，建议 22 LTS**（新版 wrangler 要求 ≥22）。

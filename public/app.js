@@ -81,6 +81,7 @@ const el = {
   setNetMin: $('#set-net-min'),
   setOfflineOn: $('#set-offline-on'),
   setOfflineMin: $('#set-offline-min'),
+  setOnlineOn: $('#set-online-on'),
   setCooldown: $('#set-cooldown'),
   setBillingDays: $('#set-billing-days'),
   toast: $('#toast'),
@@ -926,6 +927,7 @@ async function loadSettings() {
     el.setNetMin.value = cfg.net_minutes;
     el.setOfflineOn.checked = !!cfg.offline_enabled;
     el.setOfflineMin.value = cfg.offline_minutes;
+    el.setOnlineOn.checked = cfg.online_enabled !== 0;
     el.setCooldown.value = cfg.cooldown_minutes;
     el.setBillingDays.value = cfg.billing_days;
   } catch (error) {
@@ -952,6 +954,7 @@ async function saveSettings(silent) {
     net_minutes: numOr(el.setNetMin.value, 10),
     offline_enabled: el.setOfflineOn.checked,
     offline_minutes: numOr(el.setOfflineMin.value, 5),
+    online_enabled: el.setOnlineOn.checked,
     cooldown_minutes: numOr(el.setCooldown.value, 60),
     billing_days: el.setBillingDays.value.trim(),
   };

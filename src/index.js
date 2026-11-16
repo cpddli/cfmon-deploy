@@ -336,7 +336,9 @@ async function handleReport(request, env, ctx) {
   if (!body || typeof body !== 'object') return bad('请求体不是合法 JSON');
 
   const tokenHash = await sha256Hex(auth[1]);
-  const row = await env.DB.prepare('SELECT id, last_sample FROM servers WHERE token_hash = ?')
+  const row = await env.DB.prepare(
+    'SELECT id, name, last_sample, last_seen, alert_state FROM servers WHERE token_hash = ?',
+  )
     .bind(tokenHash)
     .first();
   if (!row) return bad('服务器密钥无效（可能已在面板里重置或删除）', 401);
@@ -345,6 +347,28 @@ async function handleReport(request, env, ctx) {
   const stats = normalizeStats(body);
   const sampleEvery = clamp(num(env.SAMPLE_INTERVAL, 60), 0, 86400);
   const dueSample = sampleEvery > 0 && now - num(row.last_sample) >= sampleEvery;
+
+  // 上线通知：首次接入 or 离线后恢复（在写库之前判断，用的是上一次的 last_seen）
+  const offlineAfter = clamp(num(env.OFFLINE_AFTER, 90), 10, 86400);
+  const prevSeen = num(row.last_seen);
+  const isFirstContact = prevSeen === 0;
+  const wasOffline = prevSeen > 0 && now - prevSeen > offlineAfter;
+  const alertState = parseJson(row.alert_state, {}) || {};
+  let notifyOnline = null; // 'new' | 'back'
+
+  if (isFirstContact || wasOffline) {
+    const cfg = await cachedConfig(env);
+    if (cfg.online_enabled && cfg.tg_token && cfg.tg_chat) {
+      if (isFirstContact) {
+        // 新机器接入只发生一次，不占用恢复通知的冷却窗口
+        notifyOnline = 'new';
+      } else if (coolingDown(alertState.online, now, cfg.cooldown_minutes)) {
+        // 恢复通知用冷却挡抖动：频繁掉线又恢复时不会刷屏
+        notifyOnline = 'back';
+        alertState.online = now;
+      }
+    }
+  }
 
   const statements = [
     env.DB.prepare(
@@ -367,6 +391,13 @@ async function handleReport(request, env, ctx) {
     ),
   ];
 
+  if (notifyOnline) {
+    statements.push(
+      env.DB.prepare('UPDATE servers SET alert_state = ? WHERE id = ?')
+        .bind(JSON.stringify(alertState), row.id),
+    );
+  }
+
   if (dueSample) {
     statements.push(
       env.DB.prepare(
@@ -387,6 +418,20 @@ async function handleReport(request, env, ctx) {
   }
 
   await env.DB.batch(statements);
+
+  // 上线通知（走 waitUntil，不拖慢 agent 的响应）
+  if (notifyOnline) {
+    const cfg = await cachedConfig(env);
+    const name = escapeHtml(row.name || body.hostname || '未命名');
+    const mins = Math.round((now - prevSeen) / 60);
+    const text =
+      notifyOnline === 'new'
+        ? `🟢 <b>${name}</b> 新机器接入\n${escapeHtml(body.hostname || '—')} · ${escapeHtml(body.os || '—')} · agent ${escapeHtml(body.agent || '—')}`
+        : `🟢 <b>${name}</b> 恢复上线\n离线了约 ${mins} 分钟，现在已恢复上报。`;
+    const task = tgSend(cfg, text).catch((error) => console.error('online notify failed', error));
+    if (ctx && ctx.waitUntil) ctx.waitUntil(task);
+    else await task;
+  }
 
   // 顺手做一次过期清理（约每 50 次上报触发一次），cron 没配也不会无限膨胀
   if (ctx && Math.random() < 0.02) {
@@ -506,11 +551,12 @@ const DEFAULT_CONFIG = {
   net_minutes: 10,
   offline_enabled: 1,
   offline_minutes: 5,
+  online_enabled: 1,
   cooldown_minutes: 60,
   billing_days: '7,3,1,0',
 };
 
-const BOOL_KEYS = ['cpu_enabled', 'mem_enabled', 'net_enabled', 'offline_enabled'];
+const BOOL_KEYS = ['cpu_enabled', 'mem_enabled', 'net_enabled', 'offline_enabled', 'online_enabled'];
 const NUM_KEYS = {
   cpu_pct: [1, 100],
   cpu_minutes: [3, 1440],
@@ -560,6 +606,20 @@ async function saveConfig(env, cfg) {
   )
     .bind(JSON.stringify(cfg))
     .run();
+  cfgCache = { value: null, at: 0 }; // 让上报路径上的缓存立刻失效
+}
+
+/**
+ * 上报路径上每次都要读配置，用 60 秒的内存缓存挡掉，
+ * 否则每台每天 2880 次上报 = 2880 次多余的读。
+ */
+let cfgCache = { value: null, at: 0 };
+async function cachedConfig(env) {
+  const t = Date.now();
+  if (cfgCache.value && t - cfgCache.at < 60000) return cfgCache.value;
+  const cfg = await loadConfig(env);
+  cfgCache = { value: cfg, at: t };
+  return cfg;
 }
 
 const maskToken = (token) => (token ? `${token.slice(0, 8)}…${token.slice(-4)}` : '');
