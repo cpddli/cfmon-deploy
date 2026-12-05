@@ -1,5 +1,16 @@
 # 更新日志
 
+## 1.7.3
+
+- 新增**每日用量汇总**：每天北京时间 0 点（UTC 16:00）把 Workers / Pages / D1 / KV / R2 免费额度使用情况推送到 Telegram
+- ⚙ 通知里可单独开关「每日 0 点发送用量汇总」；需要先配好 Telegram 和 📊 里的账户 Token
+
+## 1.7.2
+
+- 新增**免费额度统计**：顶栏 📊 打开，实时看 Cloudflare 账户的 Workers / Pages / D1 / KV / R2 免费额度使用情况
+- 数据来自 Cloudflare GraphQL Analytics API，需要填一个「Account → Analytics → Read」权限的 Token + Account ID（存 D1，回显打码）
+- 只在打开弹层且缓存超过 20 分钟时拉取（约 4 个外部子请求），不碰 agent 上报的热路径
+
 ## 1.7.1
 
 - **UI 整体优化**：更克制的配色与阴影、统一圆角与字号、卡片悬停更有层次

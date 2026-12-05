@@ -679,11 +679,12 @@ const DEFAULT_CONFIG = {
   offline_minutes: 5,
   online_enabled: 1,
   power_enabled: 1,
+  usage_report_enabled: 1,
   cooldown_minutes: 60,
   billing_days: '7,3,1,0',
 };
 
-const BOOL_KEYS = ['cpu_enabled', 'mem_enabled', 'net_enabled', 'offline_enabled', 'online_enabled', 'power_enabled'];
+const BOOL_KEYS = ['cpu_enabled', 'mem_enabled', 'net_enabled', 'offline_enabled', 'online_enabled', 'power_enabled', 'usage_report_enabled'];
 const NUM_KEYS = {
   cpu_pct: [1, 100],
   cpu_minutes: [3, 1440],
@@ -825,6 +826,383 @@ async function handleTestTelegram(env) {
   );
   if (!res.ok) return json({ error: res.error || '发送失败' }, 400);
   return json({ ok: true });
+}
+
+/* ------------------------------------------------------------ 免费额度统计 */
+
+/**
+ * 把 Cloudflare 免费额度统计（Workers / Pages / D1 / KV / R2）并进面板。
+ * 数据来源是 Cloudflare GraphQL Analytics API，需要管理员填一个
+ * 「Account → Analytics → Read」权限的 API Token + Account ID。
+ *
+ * 只在管理员打开「用量」弹层、且缓存超过 20 分钟时才拉取，
+ * 一次拉取约 4 个外部子请求，完全不影响 agent 上报的热路径。
+ */
+const USAGE_LIMITS = {
+  requestsDaily: 100000,
+  d1RowsReadDaily: 5000000,
+  d1RowsWrittenDaily: 100000,
+  d1StorageBytes: 5 * 1024 ** 3,
+  kvReadsDaily: 100000,
+  kvWritesDaily: 1000,
+  kvDeletesDaily: 1000,
+  kvListsDaily: 1000,
+  kvStorageBytes: 1024 ** 3,
+  r2ClassAMonthly: 1000000,
+  r2ClassBMonthly: 10000000,
+  r2StorageBytes: 10 * 1024 ** 3,
+};
+
+const USAGE_TTL = 20 * 60; // 两次 GraphQL 拉取之间的最小间隔（秒）
+
+const R2_CLASS_A = new Set([
+  'listbuckets', 'putbucket', 'listobjects', 'listobjectsv2', 'putobject', 'copyobject',
+  'completemultipartupload', 'createmultipartupload', 'lifecyclestoragetiertransition',
+  'listmultipartuploads', 'uploadpart', 'uploadpartcopy', 'listparts',
+  'putbucketencryption', 'putbucketcors', 'putbucketlifecycleconfiguration',
+]);
+const R2_CLASS_B = new Set([
+  'headbucket', 'headobject', 'getobject', 'usagesummary', 'getbucketencryption',
+  'getbucketlocation', 'getbucketcors', 'getbucketlifecycleconfiguration',
+]);
+const R2_FREE = new Set(['deleteobject', 'deleteobjects', 'deletebucket', 'abortmultipartupload']);
+
+const emptyD1 = () => ({
+  rowsRead: 0, rowsReadLimit: USAGE_LIMITS.d1RowsReadDaily,
+  rowsWritten: 0, rowsWrittenLimit: USAGE_LIMITS.d1RowsWrittenDaily,
+  storageBytes: 0, storageLimitBytes: USAGE_LIMITS.d1StorageBytes, databases: 0, period: 'day',
+});
+const emptyKV = () => ({
+  reads: 0, readsLimit: USAGE_LIMITS.kvReadsDaily,
+  writes: 0, writesLimit: USAGE_LIMITS.kvWritesDaily,
+  deletes: 0, deletesLimit: USAGE_LIMITS.kvDeletesDaily,
+  lists: 0, listsLimit: USAGE_LIMITS.kvListsDaily,
+  storageBytes: 0, storageLimitBytes: USAGE_LIMITS.kvStorageBytes, period: 'day',
+});
+const emptyR2 = () => ({
+  classA: 0, classALimit: USAGE_LIMITS.r2ClassAMonthly,
+  classB: 0, classBLimit: USAGE_LIMITS.r2ClassBMonthly,
+  storageBytes: 0, storageLimitBytes: USAGE_LIMITS.r2StorageBytes, period: 'month',
+});
+
+async function loadUsageConfig(env) {
+  const row = await env.DB.prepare("SELECT value FROM settings WHERE key = 'usage_cfg'").first();
+  const stored = row ? parseJson(row.value, {}) || {} : {};
+  return {
+    account_id: String(stored.account_id || '').trim().slice(0, 64),
+    api_token: String(stored.api_token || ''),
+  };
+}
+
+async function saveUsageConfig(env, cfg) {
+  await env.DB.prepare(
+    "INSERT INTO settings (key, value) VALUES ('usage_cfg', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+  )
+    .bind(JSON.stringify(cfg))
+    .run();
+}
+
+async function loadUsageCache(env) {
+  const row = await env.DB.prepare("SELECT value FROM settings WHERE key = 'usage_cache'").first();
+  const stored = row ? parseJson(row.value, {}) || {} : {};
+  return { at: num(stored.at), data: stored.data || null };
+}
+
+async function saveUsageCache(env, at, data) {
+  await env.DB.prepare(
+    "INSERT INTO settings (key, value) VALUES ('usage_cache', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+  )
+    .bind(JSON.stringify({ at, data }))
+    .run();
+}
+
+const maskAccountId = (id) => (id ? `${id.slice(0, 6)}…${id.slice(-4)}` : '');
+
+function usageWindow() {
+  const now = new Date();
+  const dayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  return {
+    nowIso: now.toISOString(),
+    dayStartIso: dayStart.toISOString(),
+    monthStartIso: monthStart.toISOString(),
+    dayStartDate: dayStart.toISOString().slice(0, 10),
+    dateEnd: now.toISOString().slice(0, 10),
+    monthStartDate: monthStart.toISOString().slice(0, 10),
+  };
+}
+
+async function cfGraphql(apiToken, accountId, query, variables) {
+  const res = await fetch('https://api.cloudflare.com/client/v4/graphql', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${apiToken}` },
+    body: JSON.stringify({ query, variables }),
+  });
+  if (!res.ok) throw new Error(`GraphQL HTTP ${res.status}`);
+  const result = await res.json();
+  if (result.errors && result.errors.length) {
+    throw new Error(result.errors.map((e) => e.message).join('; '));
+  }
+  const account = result && result.data && result.data.viewer && result.data.viewer.accounts && result.data.viewer.accounts[0];
+  if (!account) throw new Error('未找到账户数据');
+  return account;
+}
+
+/** 取每个 id 的最新一个分组（用于存储类指标的「最新快照」） */
+function latestGroups(groups, idField, timeField) {
+  const m = new Map();
+  for (const g of groups || []) {
+    const dim = g.dimensions || {};
+    const id = dim[idField] || '__';
+    const time = String(dim[timeField] || '');
+    const cur = m.get(id);
+    if (!cur || time >= cur.time) m.set(id, { time, g });
+  }
+  return Array.from(m.values()).map((x) => x.g);
+}
+
+const sumReq = (groups) => (groups || []).reduce((t, g) => t + num(g && g.sum && g.sum.requests), 0);
+
+async function queryWorkersPages(token, accountId, w) {
+  const account = await cfGraphql(
+    token, accountId,
+    `query getBillingMetrics($accountTag: String!, $filter: AccountWorkersInvocationsAdaptiveFilter_InputObject) {
+      viewer { accounts(filter: {accountTag: $accountTag}) {
+        pagesFunctionsInvocationsAdaptiveGroups(limit: 1000, filter: $filter) { sum { requests } }
+        workersInvocationsAdaptive(limit: 10000, filter: $filter) { sum { requests } }
+      } }
+    }`,
+    { accountTag: accountId, filter: { datetime_geq: w.dayStartIso, datetime_leq: w.nowIso } },
+  );
+  return {
+    pages: sumReq(account.pagesFunctionsInvocationsAdaptiveGroups),
+    workers: sumReq(account.workersInvocationsAdaptive),
+  };
+}
+
+async function queryD1(token, accountId, w) {
+  const d1 = emptyD1();
+  const account = await cfGraphql(
+    token, accountId,
+    `query D1Usage($accountTag: String!, $dayStart: Date!, $dateEnd: Date!, $storageStart: Date!) {
+      viewer { accounts(filter: {accountTag: $accountTag}) {
+        d1AnalyticsAdaptiveGroups(limit: 10000, filter: {date_geq: $dayStart, date_leq: $dateEnd}) {
+          sum { rowsRead rowsWritten }
+          dimensions { date databaseId }
+        }
+        d1StorageAdaptiveGroups(limit: 10000, filter: {date_geq: $storageStart, date_leq: $dateEnd}, orderBy: [date_DESC]) {
+          max { databaseSizeBytes }
+          dimensions { date databaseId }
+        }
+      } }
+    }`,
+    { accountTag: accountId, dayStart: w.dayStartDate, dateEnd: w.dateEnd, storageStart: w.monthStartDate },
+  );
+  for (const g of account.d1AnalyticsAdaptiveGroups || []) {
+    d1.rowsRead += num(g.sum && g.sum.rowsRead);
+    d1.rowsWritten += num(g.sum && g.sum.rowsWritten);
+  }
+  const latest = latestGroups(account.d1StorageAdaptiveGroups, 'databaseId', 'date');
+  d1.databases = latest.length;
+  d1.storageBytes = latest.reduce((t, g) => t + num(g.max && g.max.databaseSizeBytes), 0);
+  return d1;
+}
+
+async function queryKV(token, accountId, w) {
+  const kv = emptyKV();
+  const account = await cfGraphql(
+    token, accountId,
+    `query KvUsage($accountTag: String!, $dayStart: Date!, $dateEnd: Date!, $storageStart: Date!) {
+      viewer { accounts(filter: {accountTag: $accountTag}) {
+        kvOperationsAdaptiveGroups(limit: 10000, filter: {date_geq: $dayStart, date_leq: $dateEnd}) {
+          sum { requests }
+          dimensions { actionType }
+        }
+        kvStorageAdaptiveGroups(limit: 10000, filter: {date_geq: $storageStart, date_leq: $dateEnd}, orderBy: [date_DESC]) {
+          max { keyCount byteCount }
+          dimensions { date namespaceId }
+        }
+      } }
+    }`,
+    { accountTag: accountId, dayStart: w.dayStartDate, dateEnd: w.dateEnd, storageStart: w.monthStartDate },
+  );
+  for (const g of account.kvOperationsAdaptiveGroups || []) {
+    const requests = num(g.sum && g.sum.requests);
+    const action = String((g.dimensions && g.dimensions.actionType) || '').toLowerCase();
+    if (action.includes('read')) kv.reads += requests;
+    else if (action.includes('write')) kv.writes += requests;
+    else if (action.includes('delete')) kv.deletes += requests;
+    else if (action.includes('list')) kv.lists += requests;
+  }
+  const latest = latestGroups(account.kvStorageAdaptiveGroups, 'namespaceId', 'date');
+  kv.storageBytes = latest.reduce((t, g) => t + num(g.max && g.max.byteCount), 0);
+  return kv;
+}
+
+async function queryR2(token, accountId, w) {
+  const r2 = emptyR2();
+  const account = await cfGraphql(
+    token, accountId,
+    `query R2Usage($accountTag: String!, $monthStart: Time!, $now: Time!) {
+      viewer { accounts(filter: {accountTag: $accountTag}) {
+        r2OperationsAdaptiveGroups(limit: 10000, filter: {datetime_geq: $monthStart, datetime_leq: $now}) {
+          sum { requests }
+          dimensions { actionType actionStatus }
+        }
+        r2StorageAdaptiveGroups(limit: 10000, filter: {datetime_geq: $monthStart, datetime_leq: $now}, orderBy: [datetime_DESC]) {
+          max { payloadSize metadataSize }
+          dimensions { datetime bucketName }
+        }
+      } }
+    }`,
+    { accountTag: accountId, monthStart: w.monthStartIso, now: w.nowIso },
+  );
+  for (const g of account.r2OperationsAdaptiveGroups || []) {
+    const status = String((g.dimensions && g.dimensions.actionStatus) || 'success').toLowerCase();
+    if (status && status !== 'success') continue;
+    const requests = num(g.sum && g.sum.requests);
+    const action = String((g.dimensions && g.dimensions.actionType) || '').replace(/[^a-z0-9]/gi, '').toLowerCase();
+    if (R2_CLASS_A.has(action)) r2.classA += requests;
+    else if (R2_CLASS_B.has(action)) r2.classB += requests;
+    else if (R2_FREE.has(action)) r2.free = (r2.free || 0) + requests;
+    else r2.other = (r2.other || 0) + requests;
+  }
+  const latest = latestGroups(account.r2StorageAdaptiveGroups, 'bucketName', 'datetime');
+  r2.storageBytes = latest.reduce((t, g) => t + num(g.max && g.max.payloadSize) + num(g.max && g.max.metadataSize), 0);
+  return r2;
+}
+
+async function fetchCloudflareUsage(env) {
+  const cfg = await loadUsageConfig(env);
+  if (!cfg.account_id || !cfg.api_token) throw new Error('还没配置 Cloudflare 账户');
+  const w = usageWindow();
+  const core = await queryWorkersPages(cfg.api_token, cfg.account_id, w);
+  const usage = {
+    workers: core.workers,
+    pages: core.pages,
+    total: core.workers + core.pages,
+    max: USAGE_LIMITS.requestsDaily,
+    resources: { d1: emptyD1(), kv: emptyKV(), r2: emptyR2() },
+    errors: [],
+  };
+  const [d1, kv, r2] = await Promise.all([
+    queryD1(cfg.api_token, cfg.account_id, w).catch((e) => { usage.errors.push(`D1: ${e.message}`); return emptyD1(); }),
+    queryKV(cfg.api_token, cfg.account_id, w).catch((e) => { usage.errors.push(`KV: ${e.message}`); return emptyKV(); }),
+    queryR2(cfg.api_token, cfg.account_id, w).catch((e) => { usage.errors.push(`R2: ${e.message}`); return emptyR2(); }),
+  ]);
+  usage.resources.d1 = d1;
+  usage.resources.kv = kv;
+  usage.resources.r2 = r2;
+  return usage;
+}
+
+async function handleGetUsage(env, force) {
+  const cfg = await loadUsageConfig(env);
+  if (!cfg.api_token) {
+    return json({
+      configured: false,
+      account_id: maskAccountId(cfg.account_id),
+      api_token_set: false,
+      account_id_set: Boolean(cfg.account_id),
+    });
+  }
+  const now = Math.floor(Date.now() / 1000);
+  const cache = await loadUsageCache(env);
+  if (!force && cache.data && now - cache.at < USAGE_TTL) {
+    return json({ configured: true, account_id: maskAccountId(cfg.account_id), api_token_set: true, updated_at: cache.at, error: null, data: cache.data });
+  }
+  let data = cache.data || null;
+  let error = null;
+  let updatedAt = cache.at;
+  try {
+    data = await fetchCloudflareUsage(env);
+    updatedAt = now;
+    await saveUsageCache(env, updatedAt, data);
+  } catch (e) {
+    error = e.message || '拉取失败';
+  }
+  return json({
+    configured: true,
+    account_id: maskAccountId(cfg.account_id),
+    api_token_set: true,
+    updated_at: updatedAt,
+    error,
+    data,
+  });
+}
+
+async function handlePutUsage(request, env) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return bad('请求体不是合法 JSON');
+  }
+  const next = await loadUsageConfig(env);
+  if (typeof body.account_id === 'string' && body.account_id.trim()) {
+    next.account_id = body.account_id.trim().slice(0, 64);
+  }
+  if (typeof body.api_token === 'string') {
+    const t = body.api_token.trim();
+    if (t === '') next.api_token = '';
+    else if (!t.includes('…')) next.api_token = t.slice(0, 256);
+  }
+  await saveUsageConfig(env, next);
+  // 清掉旧缓存，让下次 GET 重新拉取（避免继续展示上一个账户的数据）
+  await saveUsageCache(env, 0, null);
+  return json({ ok: true });
+}
+
+/* ------------------------------------------------------------ 每日用量汇总 */
+
+/** 后端精简版字节/数字格式化（电报消息用） */
+function humanBytes(n) {
+  const v = num(n);
+  if (v <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  const i = Math.min(units.length - 1, Math.floor(Math.log(v) / Math.log(1024)));
+  return `${(v / 1024 ** i).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+const humanNum = (n) => num(n).toLocaleString('en-US');
+const usagePct = (used, limit) => (num(limit) > 0 ? `${Math.min(100, (num(used) / num(limit)) * 100).toFixed(1)}%` : '—');
+
+/** 把 usage 数据拼成一条电报消息 */
+function formatUsageReport(usage) {
+  const d1 = usage.resources.d1;
+  const kv = usage.resources.kv;
+  const r2 = usage.resources.r2;
+  const date = new Date().toISOString().slice(0, 10);
+  const lines = [
+    `📊 <b>cfmon 每日用量</b> · ${date}`,
+    `请求量 ${humanNum(usage.total)} / ${humanNum(usage.max)}（${usagePct(usage.total, usage.max)}）`,
+    `  Workers ${humanNum(usage.workers)} · Pages ${humanNum(usage.pages)}`,
+    `D1 读 ${humanNum(d1.rowsRead)}/${humanNum(d1.rowsReadLimit)} · 写 ${humanNum(d1.rowsWritten)}/${humanNum(d1.rowsWrittenLimit)} · 存储 ${humanBytes(d1.storageBytes)}/${humanBytes(d1.storageLimitBytes)}`,
+    `KV 读 ${humanNum(kv.reads)}/${humanNum(kv.readsLimit)} · 写 ${humanNum(kv.writes)}/${humanNum(kv.writesLimit)} · 存储 ${humanBytes(kv.storageBytes)}/${humanBytes(kv.storageLimitBytes)}`,
+    `R2 A ${humanNum(r2.classA)}/${humanNum(r2.classALimit)} · B ${humanNum(r2.classB)}/${humanNum(r2.classBLimit)} · 存储 ${humanBytes(r2.storageBytes)}/${humanBytes(r2.storageLimitBytes)}`,
+  ];
+  if (usage.errors && usage.errors.length) {
+    lines.push(`⚠️ 部分项目拉取失败：${usage.errors.join(' · ')}`);
+  }
+  return lines.join('\n');
+}
+
+/** 每日 0 点（北京时间 = UTC 16:00）发一条用量汇总到 Telegram */
+async function runUsageReport(env) {
+  const cfg = await loadConfig(env);
+  if (!cfg.usage_report_enabled) return { skipped: '已关闭' };
+  if (!cfg.tg_token || !cfg.tg_chat) return { skipped: 'telegram 未配置' };
+  const ucfg = await loadUsageConfig(env);
+  if (!ucfg.account_id || !ucfg.api_token) return { skipped: '用量账户未配置' };
+
+  let usage;
+  try {
+    usage = await fetchCloudflareUsage(env);
+  } catch (e) {
+    console.error('usage report fetch failed:', e && e.message ? e.message : e);
+    return { error: e.message || '拉取失败' };
+  }
+  const res = await tgSend(cfg, formatUsageReport(usage));
+  return res.ok ? { ok: true } : { error: res.error };
 }
 
 const coolingDown = (last, nowTs, minutes) => !last || nowTs - num(last) >= minutes * 60;
@@ -1188,6 +1566,13 @@ async function route(request, env, url, path, ctx) {
   }
   if (path === '/api/settings/test' && method === 'POST') return handleTestTelegram(env);
 
+  if (path === '/api/usage') {
+    if (method === 'GET') return handleGetUsage(env, false);
+    if (method === 'PUT') return handlePutUsage(request, env);
+    return json({ error: '方法不允许' }, 405);
+  }
+  if (path === '/api/usage/refresh' && method === 'POST') return handleGetUsage(env, true);
+
   // 注意要放在 SERVER_PATH 之前，否则会被当成 :id
   if (path === '/api/servers/reorder' && method === 'POST') return handleReorder(request, env);
 
@@ -1233,11 +1618,17 @@ export default {
       await ensureSchema(env).catch((error) => console.error('ensureSchema failed', error));
     }
     const cron = event && event.cron;
-    // 每天 03:17 那次只做清理；其余（每 2 分钟）跑告警评估
+    // 每天 03:17 那次只做清理
     if (cron === '17 3 * * *') {
       ctx.waitUntil(prune(env).catch((error) => console.error('prune failed', error)));
       return;
     }
+    // 每天北京时间 0 点（UTC 16:00）发用量汇总
+    if (cron === '0 16 * * *') {
+      ctx.waitUntil(runUsageReport(env).catch((error) => console.error('usage report failed', error)));
+      return;
+    }
+    // 其余（每 2 分钟）跑告警评估
     ctx.waitUntil(runAlerts(env).catch((error) => console.error('alerts failed', error)));
   },
 };

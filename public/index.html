@@ -47,6 +47,7 @@
     <div class="actions">
       <span class="pulse" id="pulse" title="自动刷新中"></span>
       <button class="icon-btn" id="btn-theme" type="button" title="切换主题">🌙</button>
+      <button class="icon-btn admin-only" id="btn-usage" type="button" title="免费额度统计">📊</button>
       <button class="icon-btn admin-only" id="btn-settings" type="button" title="通知设置">⚙</button>
       <button class="btn admin-only" id="btn-add" type="button">＋ 添加服务器</button>
       <button class="btn primary guest-only" id="btn-login" type="button">登录</button>
@@ -168,6 +169,8 @@
         离线超过 <input class="num" id="set-offline-min" type="number" min="1" max="1440"> 分钟</label>
       <label class="set-line"><input type="checkbox" id="set-online-on">
         上线通知（新机器接入 / 断线后恢复）</label>
+      <label class="set-line"><input type="checkbox" id="set-usage-report-on">
+        每日 0 点发送用量汇总（北京时间）</label>
       <label class="set-line">同类提醒冷却 <input class="num" id="set-cooldown" type="number" min="5" max="10080"> 分钟</label>
     </div>
 
@@ -187,6 +190,35 @@
     <div class="row-end">
       <button class="btn ghost" data-close type="button">关闭</button>
       <button class="btn primary" id="btn-set-save" type="button">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- ============ 免费额度统计 ============ -->
+<div class="modal hidden" id="usage-modal">
+  <div class="modal-mask" data-close></div>
+  <div class="modal-body wide">
+    <h2>免费额度</h2>
+    <p class="muted">Cloudflare 账户的 Workers / Pages / D1 / KV / R2 免费额度使用情况，20 分钟缓存。</p>
+
+    <div id="usage-config" class="set-section hidden">
+      <h3>账户配置</h3>
+      <div class="set-row">
+        <label class="field grow"><span>Account ID</span>
+          <input id="usage-account" placeholder="Dashboard 右侧可复制" autocomplete="off" spellcheck="false"></label>
+        <label class="field grow"><span>API Token</span>
+          <input id="usage-token" placeholder="Account → Analytics → Read" autocomplete="off" spellcheck="false"></label>
+        <button class="btn primary" id="btn-usage-save" type="button">保存</button>
+      </div>
+      <p class="hint">到 <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener">dash.cloudflare.com/profile/api-tokens</a> 建一个「Account → Analytics → Read」权限的 Token；Token 只存 D1，接口只回显掩码。</p>
+    </div>
+
+    <div id="usage-body"></div>
+
+    <div class="row-end">
+      <button class="btn ghost" id="btn-usage-edit" type="button">修改配置</button>
+      <button class="btn" id="btn-usage-refresh" type="button">刷新</button>
+      <button class="btn ghost" data-close type="button">关闭</button>
     </div>
   </div>
 </div>

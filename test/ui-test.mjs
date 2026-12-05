@@ -114,6 +114,7 @@ let authed = false;
 let settingsSaved = null;
 const calls = [];
 let pendingCmd = null; // 下发过的电源指令，模拟服务端排队状态
+let usageCfgSaved = null; // 保存的用量账户配置
 
 window.fetch = async (input, init = {}) => {
   const url = new URL(String(input), 'http://panel.test');
@@ -172,6 +173,31 @@ window.fetch = async (input, init = {}) => {
     return reply({ ok: true, ...settingsSaved });
   }
   if (url.pathname === '/api/settings/test') return reply({ ok: true });
+
+  if (url.pathname === '/api/usage' && method === 'GET') {
+    return reply({
+      configured: true, account_id: '575338…c3ab', api_token_set: true, updated_at: now, error: null,
+      data: {
+        workers: 10434, pages: 100, total: 10534, max: 100000,
+        resources: {
+          d1: { rowsRead: 108231, rowsReadLimit: 5000000, rowsWritten: 17523, rowsWrittenLimit: 100000, storageBytes: 688128, storageLimitBytes: 5368709120 },
+          kv: { reads: 0, readsLimit: 100000, writes: 0, writesLimit: 1000, deletes: 0, deletesLimit: 1000, lists: 0, listsLimit: 1000, storageBytes: 0, storageLimitBytes: 1073741824 },
+          r2: { classA: 0, classALimit: 1000000, classB: 0, classBLimit: 10000000, storageBytes: 0, storageLimitBytes: 10737418240 },
+        },
+        errors: [],
+      },
+    });
+  }
+  if (url.pathname === '/api/usage' && method === 'PUT') {
+    usageCfgSaved = JSON.parse(init.body || '{}');
+    return reply({ ok: true });
+  }
+  if (url.pathname === '/api/usage/refresh') {
+    return reply({
+      configured: true, account_id: '575338…c3ab', api_token_set: true, updated_at: now, error: null,
+      data: { workers: 10434, pages: 100, total: 10534, max: 100000, resources: { d1: { rowsRead: 108231, rowsReadLimit: 5000000, rowsWritten: 17523, rowsWrittenLimit: 100000, storageBytes: 688128, storageLimitBytes: 5368709120 }, kv: { reads: 0, readsLimit: 100000, writes: 0, writesLimit: 1000, deletes: 0, deletesLimit: 1000, lists: 0, listsLimit: 1000, storageBytes: 0, storageLimitBytes: 1073741824 }, r2: { classA: 0, classALimit: 1000000, classB: 0, classBLimit: 10000000, storageBytes: 0, storageLimitBytes: 10737418240 } }, errors: [] },
+    });
+  }
 
   if (url.pathname === '/api/servers' && method === 'POST') {
     return reply({ ok: true, id: 'srv-new', name: '新加坡-03', token: 'tok_abcdef1234567890' }, 201);
@@ -321,6 +347,28 @@ console.log('  \u2713 登录成功，退出游客模式');
 
   pendingCmd = null;
   console.log('  \u2713 详情页可下发重启 / 关机，并显示排队中');
+}
+
+/* 7d. 免费额度统计弹层 */
+{
+  const btn = document.getElementById('btn-usage');
+  assert.ok(btn.classList.contains('admin-only'), '用量按钮应仅管理员可见');
+  click(btn);
+  await waitFor(() => !document.getElementById('usage-modal').classList.contains('hidden'), '用量弹层打开');
+  await waitFor(() => document.getElementById('usage-body').textContent.includes('请求量'), '用量数据渲染');
+  const body = document.getElementById('usage-body').textContent;
+  assert.ok(body.includes('Workers'), '缺少 Workers 数字');
+  assert.ok(body.includes('10,534'), `总请求数异常：${body.slice(0, 200)}`);
+  assert.ok(body.includes('D1'), '缺少 D1 分组');
+  assert.ok(body.includes('R2'), '缺少 R2 分组');
+  assert.ok(body.includes('575338…c3ab'), '账号 id 应打码显示');
+
+  // 刷新按钮会走 /api/usage/refresh
+  click(document.getElementById('btn-usage-refresh'));
+  await waitFor(() => calls.some((c) => c.path === '/api/usage/refresh'), '发出刷新请求');
+  click(document.querySelector('#usage-modal [data-close]'));
+  assert.ok(document.getElementById('usage-modal').classList.contains('hidden'));
+  console.log('  \u2713 免费额度弹层可打开、渲染、刷新');
 }
 
 /* 7b. 通知设置弹层：回填 + 保存 */

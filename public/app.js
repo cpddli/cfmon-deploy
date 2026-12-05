@@ -82,8 +82,17 @@ const el = {
   setOfflineMin: $('#set-offline-min'),
   setOnlineOn: $('#set-online-on'),
   setPowerOn: $('#set-power-on'),
+  setUsageReportOn: $('#set-usage-report-on'),
   setCooldown: $('#set-cooldown'),
   setBillingDays: $('#set-billing-days'),
+  usageModal: $('#usage-modal'),
+  usageConfig: $('#usage-config'),
+  usageAccount: $('#usage-account'),
+  usageToken: $('#usage-token'),
+  usageBody: $('#usage-body'),
+  btnUsageSave: $('#btn-usage-save'),
+  btnUsageEdit: $('#btn-usage-edit'),
+  btnUsageRefresh: $('#btn-usage-refresh'),
   toast: $('#toast'),
 };
 
@@ -980,6 +989,7 @@ async function loadSettings() {
     el.setOfflineMin.value = cfg.offline_minutes;
     el.setOnlineOn.checked = cfg.online_enabled !== 0;
     if (el.setPowerOn) el.setPowerOn.checked = cfg.power_enabled !== 0;
+    if (el.setUsageReportOn) el.setUsageReportOn.checked = cfg.usage_report_enabled !== 0;
     el.setCooldown.value = cfg.cooldown_minutes;
     el.setBillingDays.value = cfg.billing_days;
   } catch (error) {
@@ -1008,6 +1018,7 @@ async function saveSettings(silent) {
     offline_minutes: numOr(el.setOfflineMin.value, 5),
     online_enabled: el.setOnlineOn.checked,
     power_enabled: el.setPowerOn ? el.setPowerOn.checked : true,
+    usage_report_enabled: el.setUsageReportOn ? el.setUsageReportOn.checked : true,
     cooldown_minutes: numOr(el.setCooldown.value, 60),
     billing_days: el.setBillingDays.value.trim(),
   };
@@ -1069,6 +1080,164 @@ async function saveBilling(server) {
     }
     toast(error.message, true);
   }
+}
+
+/* ------------------------------------------------------------ 免费额度统计 */
+
+const fmtNum = (n) => Number(n || 0).toLocaleString('en-US');
+const fmtBytes2 = (n) => fmtBytes(n);
+
+function usageRow(label, used, limit, fmt = fmtNum) {
+  const u = Number(used) || 0;
+  const l = Number(limit) || 0;
+  const pct = l > 0 ? Math.min(100, (u / l) * 100) : 0;
+  const cls = pct >= 88 ? 'lv-bad' : pct >= 70 ? 'lv-warn' : 'lv-ok';
+  return `
+    <div class="usage-row">
+      <div class="usage-row-head">
+        <span>${esc(label)}</span>
+        <b>${fmt(u)} / ${fmt(l)}<i>${l > 0 ? ` ${pct.toFixed(1)}%` : ''}</i></b>
+      </div>
+      <div class="bar"><s class="${cls}" style="width:${Math.max(pct, 0.8).toFixed(1)}%"></s></div>
+    </div>`;
+}
+
+function usageGroup(title, meta, rowsHtml) {
+  return `
+    <div class="usage-group">
+      <div class="usage-group-head"><h4>${esc(title)}</h4><span>${esc(meta)}</span></div>
+      ${rowsHtml}
+    </div>`;
+}
+
+function renderUsage(payload) {
+  const box = el.usageBody;
+  if (!payload.configured) {
+    const idHint = payload.account_id_set
+      ? `<p class="hint">账户 ID 已保存（${esc(payload.account_id)}），只填 Token 即可。</p>`
+      : '';
+    box.innerHTML = `<div class="empty" style="padding:34px 16px">
+      <div class="empty-icon">📊</div>
+      <h2>还没配置 Token</h2>
+      <p class="muted">填上 API Token 后就能看到免费额度使用情况。${idHint}</p>
+    </div>`;
+    el.usageConfig.classList.remove('hidden');
+    el.btnUsageEdit.classList.add('hidden');
+    return;
+  }
+
+  el.usageConfig.classList.add('hidden');
+  el.btnUsageEdit.classList.remove('hidden');
+
+  if (!payload.data) {
+    box.innerHTML = `<div class="empty" style="padding:34px 16px">
+      <div class="empty-icon">⚠️</div>
+      <h2>拉取失败</h2>
+      <p class="muted">${esc(payload.error || '未知错误')}</p>
+    </div>`;
+    return;
+  }
+
+  const d = payload.data || {};
+  const res = d.resources || {};
+  const d1 = res.d1 || {};
+  const kv = res.kv || {};
+  const r2 = res.r2 || {};
+  const total = Number(d.total) || 0;
+  const max = Number(d.max) || 100000;
+  const pct = max > 0 ? Math.min(100, (total / max) * 100) : 0;
+  const updated = payload.updated_at ? new Date(payload.updated_at * 1000).toLocaleString() : '—';
+  const errLine = (d.errors && d.errors.length)
+    ? `<p class="hint" style="color:var(--orange)">部分项目拉取失败：${esc(d.errors.join(' · '))}</p>`
+    : '';
+
+  box.innerHTML = `
+    <div class="usage-summary">
+      <div class="usage-summary-head">
+        <span>请求量（今日）</span>
+        <b>${fmtNum(total)} / ${fmtNum(max)} <i>${pct.toFixed(1)}%</i></b>
+      </div>
+      <div class="bar"><s class="${pct >= 88 ? 'lv-bad' : pct >= 70 ? 'lv-warn' : 'lv-ok'}" style="width:${Math.max(pct, 0.8).toFixed(1)}%"></s></div>
+      <div class="usage-split">
+        <span>Workers <b>${fmtNum(d.workers)}</b></span>
+        <span>Pages <b>${fmtNum(d.pages)}</b></span>
+      </div>
+    </div>
+    ${usageGroup('D1', '今日读写 · 存储', [
+      usageRow('读', d1.rowsRead, d1.rowsReadLimit),
+      usageRow('写', d1.rowsWritten, d1.rowsWrittenLimit),
+      usageRow('存储', d1.storageBytes, d1.storageLimitBytes, fmtBytes2),
+    ].join(''))}
+    ${usageGroup('Workers KV', '今日读写删列 · 存储', [
+      usageRow('读', kv.reads, kv.readsLimit),
+      usageRow('写', kv.writes, kv.writesLimit),
+      usageRow('删', kv.deletes, kv.deletesLimit),
+      usageRow('列', kv.lists, kv.listsLimit),
+      usageRow('存储', kv.storageBytes, kv.storageLimitBytes, fmtBytes2),
+    ].join(''))}
+    ${usageGroup('R2', '本月操作 · 存储', [
+      usageRow('Class A', r2.classA, r2.classALimit),
+      usageRow('Class B', r2.classB, r2.classBLimit),
+      usageRow('存储', r2.storageBytes, r2.storageLimitBytes, fmtBytes2),
+    ].join(''))}
+    ${errLine}
+    <p class="hint">更新时间 ${esc(updated)} · 账户 ${esc(payload.account_id || '')}</p>`;
+}
+
+async function loadUsage(force = false) {
+  try {
+    const payload = await api(force ? '/api/usage/refresh' : '/api/usage', {
+      method: force ? 'POST' : 'GET',
+    });
+    renderUsage(payload);
+    return payload;
+  } catch (error) {
+    if (error.status === 401) {
+      showLogin();
+      return null;
+    }
+    el.usageBody.innerHTML = `<div class="empty" style="padding:34px 16px"><div class="empty-icon">⚠️</div><h2>加载失败</h2><p class="muted">${esc(error.message)}</p></div>`;
+    return null;
+  }
+}
+
+function openUsage() {
+  if (!state.authed) {
+    showLogin();
+    return;
+  }
+  el.usageModal.classList.remove('hidden');
+  loadUsage();
+}
+
+async function saveUsageCfg() {
+  try {
+    await api('/api/usage', {
+      method: 'PUT',
+      body: {
+        account_id: el.usageAccount.value.trim(),
+        api_token: el.usageToken.value.trim(),
+      },
+    });
+    toast('已保存');
+    el.usageToken.value = '';
+    el.usageToken.placeholder = '已设置（留空表示不修改）';
+    await loadUsage(true);
+  } catch (error) {
+    if (error.status === 401) {
+      showLogin();
+      return;
+    }
+    toast(error.message, true);
+  }
+}
+
+function editUsageCfg() {
+  el.usageConfig.classList.remove('hidden');
+  el.usageAccount.value = '';
+  el.usageToken.value = '';
+  el.usageAccount.placeholder = '留空则保留已保存的账户';
+  el.usageToken.placeholder = 'Account → Analytics → Read';
 }
 
 /* -------------------------------------------------------------------- 事件 */
@@ -1166,6 +1335,7 @@ document.addEventListener('keydown', (event) => {
   if (!el.detail.classList.contains('hidden')) closeDetail();
   el.addModal.classList.add('hidden');
   el.settingsModal.classList.add('hidden');
+  el.usageModal.classList.add('hidden');
 });
 
 $('#btn-add').addEventListener('click', openAddModal);
@@ -1174,6 +1344,10 @@ $('#btn-login2').addEventListener('click', showLogin);
 $('#btn-settings').addEventListener('click', openSettings);
 $('#btn-set-save').addEventListener('click', () => saveSettings(false));
 $('#btn-tg-test').addEventListener('click', testTelegram);
+$('#btn-usage').addEventListener('click', openUsage);
+el.btnUsageSave.addEventListener('click', saveUsageCfg);
+el.btnUsageEdit.addEventListener('click', editUsageCfg);
+el.btnUsageRefresh.addEventListener('click', () => loadUsage(true));
 el.btnTheme.addEventListener('click', () => {
   state.theme = state.theme === 'dark' ? 'light' : 'dark';
   try {

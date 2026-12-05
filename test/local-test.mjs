@@ -73,6 +73,18 @@ globalThis.fetch = async (input, init = {}) => {
     tgCalls.push({ text: body.text, chat: body.chat_id });
     return { ok: true, status: 200, json: async () => ({ ok: true, result: { message_id: 1 } }) };
   }
+  // Cloudflare GraphQL 打桩：返回一个空账户，让用量统计跑通但不真的联网
+  if (url.includes('api.cloudflare.com')) {
+    return {
+      ok: true, status: 200,
+      json: async () => ({ data: { viewer: { accounts: [{
+        pagesFunctionsInvocationsAdaptiveGroups: [], workersInvocationsAdaptive: [],
+        d1AnalyticsAdaptiveGroups: [], d1StorageAdaptiveGroups: [],
+        kvOperationsAdaptiveGroups: [], kvStorageAdaptiveGroups: [],
+        r2OperationsAdaptiveGroups: [], r2StorageAdaptiveGroups: [],
+      }] } } }),
+    };
+  }
   return realFetch(input, init);
 };
 
@@ -673,6 +685,67 @@ const runCron = async () => {
 
   await call(`/api/servers/${id}`, { method: 'DELETE' });
   ok('过期指令作废不再下发；面板触发的重启不会自己吵出离线告警');
+}
+
+/* 16j. 免费额度统计：配置、掩码、缓存、游客无权 */
+{
+  // 未配置
+  const empty = await call('/api/usage');
+  assert.equal(empty.status, 200);
+  assert.equal(empty.data.configured, false);
+
+  // 游客无权
+  const guest = await call('/api/usage', { anon: true });
+  assert.equal(guest.status, 401);
+
+  // 保存配置（token 打码不回显、账号 id 打码）
+  const put = await call('/api/usage', {
+    method: 'PUT',
+    body: { account_id: '5753381df2c595ef5e836603904ec3ab', api_token: 'secret-cf-token-123' },
+  });
+  assert.equal(put.status, 200);
+
+  const got = await call('/api/usage');
+  assert.equal(got.status, 200);
+  assert.equal(got.data.configured, true);
+  assert.equal(got.data.api_token_set, true);
+  assert.ok(got.data.account_id.includes('…'), `账号 id 应打码：${got.data.account_id}`);
+  assert.equal(got.data.account_id, '575338…c3ab');
+  assert.ok(got.data.data, '应拉取到（打桩的）用量数据');
+  assert.equal(got.data.data.total, 0);
+  assert.equal(got.data.data.max, 100000);
+
+  // 用掩码值再保存不该覆盖真 token
+  await call('/api/usage', { method: 'PUT', body: { api_token: 'secr…123' } });
+  const cfg = JSON.parse(db.prepare("SELECT value FROM settings WHERE key = 'usage_cfg'").get().value);
+  assert.equal(cfg.api_token, 'secret-cf-token-123', '掩码值不应覆盖真实 token');
+
+  ok('免费额度：配置/掩码/打桩拉取正常，游客无权');
+}
+
+/* 16k. 每日 0 点用量汇总：cron 触发发一条 Telegram */
+{
+  const before = tgCalls.length;
+  const pending = [];
+  await worker.scheduled({ cron: '0 16 * * *' }, env, { waitUntil: (p) => pending.push(p) });
+  await Promise.all(pending);
+  assert.equal(tgCalls.length, before + 1, '应发送每日用量汇总');
+  const msg = tgCalls[tgCalls.length - 1].text;
+  assert.ok(msg.includes('每日用量'), msg);
+  assert.ok(msg.includes('D1'), msg);
+  assert.ok(msg.includes('R2'), msg);
+  assert.ok(msg.includes('0 / 100,000'), `应含请求量 0/100,000：${msg}`);
+
+  // 关掉开关后不再发
+  await call('/api/settings', { method: 'PUT', body: { usage_report_enabled: false } });
+  const b2 = tgCalls.length;
+  const pending2 = [];
+  await worker.scheduled({ cron: '0 16 * * *' }, env, { waitUntil: (p) => pending2.push(p) });
+  await Promise.all(pending2);
+  assert.equal(tgCalls.length, b2, '关闭后不该再发用量汇总');
+  await call('/api/settings', { method: 'PUT', body: { usage_report_enabled: true } });
+
+  ok('每日 0 点用量汇总会推送，且可整体关闭');
 }
 
 /* 17. 登出 */
