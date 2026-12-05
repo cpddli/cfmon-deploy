@@ -1,24 +1,27 @@
-# cfmon —— Cloudflare Workers + D1 服务器监控面板
-# 这个文件是「一键部署」用的通用配置：
-# database_id 是占位值，部署时会让你选一个已有的 D1 数据库，或者现场新建一个。
-
+# Cloudflare Workers + D1 配置（模板仓库：一键部署用）
 name = "cfmon"
 main = "src/index.js"
 compatibility_date = "2025-04-01"
 
+# 静态资源（面板前端 + agent 脚本）
 [assets]
 directory = "./public"
 binding = "ASSETS"
 
 [vars]
+# 超过多少秒没有收到上报就算离线（建议 = 上报间隔 × 3）
 OFFLINE_AFTER = "90"
+# 历史采样间隔（秒）。0 = 关闭历史曲线，只保留最新状态
 SAMPLE_INTERVAL = "60"
+# 历史数据保留天数
 RETENTION_DAYS = "1"
 
+# 一键部署时 Cloudflare 会让你新建 D1 数据库并自动绑定；
+# 手动部署请把 database_id 换成 wrangler d1 create cfmon 输出的 id
 [[d1_databases]]
 binding = "DB"
 database_name = "cfmon"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "REPLACE_WITH_YOUR_D1_ID"
 
 [triggers]
 crons = ["*/2 * * * *", "17 3 * * *"]

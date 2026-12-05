@@ -13,7 +13,8 @@
     "test": "node test/local-test.mjs",
     "test:ui": "node test/ui-test.mjs",
     "test:agent": "python3 test/agent-test.py",
-    "test:shell": "sh test/shell-test.sh"
+    "test:shell": "sh test/shell-test.sh",
+    "test:power": "node test/power-test.mjs"
   },
   "devDependencies": {
     "jsdom": "^31.0.0",

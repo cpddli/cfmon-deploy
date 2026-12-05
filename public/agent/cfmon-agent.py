@@ -20,13 +20,18 @@ import os
 import platform
 import socket
 import ssl
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 CONF_PATH = "/etc/cfmon/agent.conf"
+
+# 面板下发的电源指令白名单（指令搭在上报响应里回来，不是实时推送）
+POWER_CMDS = {"reboot": ["shutdown", "-r", "now", "cfmon: reboot requested from panel"],
+              "poweroff": ["shutdown", "-h", "now", "cfmon: poweroff requested from panel"]}
 
 
 # --------------------------------------------------------------------- 工具
@@ -254,8 +259,77 @@ def post_report(url, token, payload, retries=3):
     return 0, last_error
 
 
-# ---------------------------------------------------------------------- 入口
+# ------------------------------------------------------------------ 面板指令
 
+def ack_command(url, token, command_id, result):
+    """回报指令执行结果。失败就算了，不能因为回报失败把常驻进程搞挂。"""
+    body = json.dumps({"id": command_id, "result": result}).encode("utf-8")
+    request = urllib.request.Request(
+        url.rstrip("/") + "/api/ack",
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + token,
+            "User-Agent": "cfmon-agent/" + VERSION,
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=10):
+            return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def handle_command(url, token, text):
+    """上报响应里带了 {"cmd":{"id":…,"name":"reboot"}} 就执行它。
+
+    只认白名单，先回报结果再执行，这样机器立刻断开也能在面板上看到反馈。
+    """
+    try:
+        data = json.loads(text or "{}")
+    except ValueError:
+        return
+    cmd = data.get("cmd")
+    if not isinstance(cmd, dict):
+        return
+
+    name = str(cmd.get("name") or "")
+    command_id = cmd.get("id")
+    if name not in POWER_CMDS or command_id is None:
+        return
+
+    if hasattr(os, "geteuid") and os.geteuid() != 0:
+        log("收到「%s」指令，但没有 root 权限，已拒绝执行" % name)
+        ack_command(url, token, command_id, "denied")
+        return
+
+    log("收到面板指令：%s（#%s），开始执行" % (name, command_id))
+    ack_command(url, token, command_id, "ok")
+    time.sleep(1)  # 给 ack 一点时间落库，随后机器就断了
+
+    argv = list(POWER_CMDS[name])
+    if name == "reboot" and not has_which(argv[0]):
+        argv = ["reboot"]
+    elif name == "poweroff" and not has_which(argv[0]):
+        argv = ["poweroff"]
+
+    try:
+        subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:  # noqa: BLE001
+        log("执行「%s」失败：%s" % (name, exc))
+        ack_command(url, token, command_id, "error")
+
+
+def has_which(binary):
+    for path in os.environ.get("PATH", "/sbin:/usr/sbin:/bin:/usr/bin").split(os.pathsep):
+        candidate = os.path.join(path, binary)
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------- 入口
 def parse_args():
     conf = read_conf(CONF_PATH)
 
@@ -314,6 +388,7 @@ def main():
                 elif args.verbose:
                     log("上报成功 cpu=%.1f%%" % payload["cpu"])
                 failures = 0
+                handle_command(args.url, args.token, text)
             else:
                 failures += 1
                 log("上报失败（%s）：%s" % (status or "无响应", text[:300]))

@@ -42,8 +42,7 @@
     <div class="brand">
       <span class="logo"></span>
       <h1>cfmon</h1>
-      <span class="brand-sub">Server Monitor</span>
-      <span class="badge-guest guest-only">游客模式</span>
+      <span class="badge-guest guest-only">游客</span>
     </div>
     <div class="actions">
       <span class="pulse" id="pulse" title="自动刷新中"></span>
@@ -57,19 +56,15 @@
 
   <section class="summary-bar">
     <div class="stat">
-      <span class="stat-label">当前时间</span>
-      <b id="stat-clock">--:--:--</b>
-    </div>
-    <div class="stat">
-      <span class="stat-label">当前在线</span>
+      <span class="stat-label">在线</span>
       <b id="stat-online">0 / 0</b>
     </div>
     <div class="stat">
-      <span class="stat-label">点亮地区</span>
+      <span class="stat-label">地区</span>
       <b id="stat-region">0</b>
     </div>
     <div class="stat">
-      <span class="stat-label">流量概览</span>
+      <span class="stat-label">总流量</span>
       <b id="stat-traffic">—</b>
     </div>
     <div class="stat">
@@ -115,18 +110,18 @@
   <div class="modal-body">
     <h2 id="add-title">添加服务器</h2>
     <div id="add-form">
-      <p class="muted">创建后会给出一次性密钥和安装命令，在服务器上执行即可。</p>
+      <p class="muted">创建后会给出一条安装命令和一次性密钥，在服务器上执行即可。</p>
       <label class="field">
         <span>名称</span>
         <input id="add-name" placeholder="例如：香港-01" maxlength="64">
       </label>
       <label class="field">
-        <span>地区（可选，一个 emoji 或短词，会显示在卡片标题前）</span>
-        <input id="add-region" placeholder="例如 🇭🇰 或 HK" maxlength="16">
+        <span>地区（可选）</span>
+        <input id="add-region" placeholder="🇭🇰 或 HK" maxlength="16">
       </label>
       <label class="field">
         <span>备注（可选）</span>
-        <input id="add-note" placeholder="例如：2C2G / 建站" maxlength="200">
+        <input id="add-note" placeholder="2C2G / 建站" maxlength="200">
       </label>
     </div>
     <div id="add-result" class="hidden"></div>
@@ -144,7 +139,7 @@
   <div class="modal-mask" data-close></div>
   <div class="modal-body wide">
     <h2>通知设置</h2>
-    <p class="muted">通过 Telegram Bot 推送告警。阈值要「持续」达到设定时长才会发，同类提醒在冷却时间内不会重复。</p>
+    <p class="muted">Telegram 告警。阈值需「持续」达到设定时长才触发，同类提醒有冷却。</p>
 
     <div class="set-section">
       <h3>Telegram</h3>
@@ -155,7 +150,7 @@
           <input id="set-tg-chat" placeholder="123456789 或 -1001234567890" autocomplete="off" spellcheck="false"></label>
         <button class="btn" id="btn-tg-test" type="button">发送测试</button>
       </div>
-      <p class="hint">找 <b>@BotFather</b> 建 bot 拿 token；跟 bot 私聊一句，再用 <b>@userinfobot</b> 查 chat id。群组 id 是负数。</p>
+      <p class="hint">Token 找 <b>@BotFather</b>；Chat ID 找 <b>@userinfobot</b>（群组为负数）。</p>
     </div>
 
     <div class="set-section">
@@ -179,7 +174,14 @@
     <div class="set-section">
       <h3>账单提醒</h3>
       <label class="set-line">到期前 <input id="set-billing-days" class="wide-input" placeholder="7,3,1,0"> 天提醒（逗号分隔，填 0 表示当天）</label>
-      <p class="hint">每台服务器的到期日、周期、是否循环计费，在它的详情弹层里单独设置。</p>
+      <p class="hint">到期日与周期在每台服务器的详情里设置。</p>
+    </div>
+
+    <div class="set-section">
+      <h3>电源控制</h3>
+      <label class="set-line"><input type="checkbox" id="set-power-on">
+        允许在服务器详情里执行「重启 / 关机」</label>
+      <p class="hint">指令由 agent 下次上报时取走（≤30 秒），需要 agent 以 root 运行。</p>
     </div>
 
     <div class="row-end">

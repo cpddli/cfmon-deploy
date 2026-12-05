@@ -11,10 +11,14 @@
 #   cfmon-agent --dry-run --once             只打印 JSON，不上报（排查用）
 #
 # 调试用环境变量：CFMON_PROC 可指向假的 /proc 目录。
+#
+# 面板上的「重启 / 关机」按钮：指令不是实时推送的，而是搭在上报响应里下发，
+# 而 agent 的下一次上报（默认 30 秒内）取走并执行，执行前先用 /api/ack 回报状态。
+# 需要 root 权限；只认 reboot / poweroff 两个白名单指令。
 
 set -eu
 
-VERSION="1.1.0"
+VERSION="1.2.0"
 CONF_FILE="${CFMON_CONF:-/etc/cfmon/agent.conf}"
 PROC="${CFMON_PROC:-/proc}"
 SAMPLE_WAIT="${CFMON_SAMPLE_WAIT:-1}"
@@ -294,37 +298,41 @@ build_json() {
 post_report() {
   _payload=$1
   _tmp=$(mktemp 2>/dev/null || printf '/tmp/cfmon-agent.%s' "$$")
+  _resp=$(mktemp 2>/dev/null || printf '/tmp/cfmon-agent-resp.%s' "$$")
   printf '%s' "$_payload" >"$_tmp"
+  : >"$_resp"
 
   _try=1
   _rc=1
   while [ "$_try" -le 3 ]; do
     _code=000
     if command -v curl >/dev/null 2>&1; then
-      _code=$(curl -sS -o /dev/null -w '%{http_code}' -m 15 -X POST "$URL/api/report" \
+      _code=$(curl -sS -o "$_resp" -w '%{http_code}' -m 15 -X POST "$URL/api/report" \
         -H 'Content-Type: application/json' \
         -H "Authorization: Bearer $TOKEN" \
         -H "User-Agent: cfmon-agent/$VERSION" \
         --data-binary "@$_tmp" 2>/dev/null) || _code=000
     elif command -v wget >/dev/null 2>&1; then
-      _code=$(wget -q -T 15 -O /dev/null --header='Content-Type: application/json' \
+      # -S 把响应头打到 stderr，用它取状态码；-O 拿响应体
+      _out=$(wget -S -T 15 -O "$_resp" --header='Content-Type: application/json' \
         --header="Authorization: Bearer $TOKEN" \
-        --post-file="$_tmp" "$URL/api/report" 2>&1 \
-        | sed -n 's/.*HTTP[/0-9.]* \([0-9]\{3\}\).*/\1/p' | tail -n 1) || _code=000
+        --post-file="$_tmp" "$URL/api/report" 2>&1) || true
+      _code=$(printf '%s\n' "$_out" | sed -n 's/.*HTTP[/0-9.]* \([0-9]\{3\}\).*/\1/p' | tail -n 1)
       if [ -z "$_code" ]; then _code=000; fi
     else
-      rm -f "$_tmp"
+      rm -f "$_tmp" "$_resp"
       die "服务器上没有 curl 也没有 wget，无法上报"
     fi
 
     if [ "$_code" = "200" ]; then
-      rm -f "$_tmp"
+      handle_response "$_resp"
+      rm -f "$_tmp" "$_resp"
       return 0
     fi
 
     case "$_code" in
       4*)
-        rm -f "$_tmp"
+        rm -f "$_tmp" "$_resp"
         warn "上报被拒绝（HTTP $_code）：多半是密钥已失效，请到面板重置密钥后重装"
         return 1
         ;;
@@ -336,8 +344,93 @@ post_report() {
     if [ "$_try" -le 3 ]; then sleep $((_try * 2)); fi
   done
 
-  rm -f "$_tmp"
+  rm -f "$_tmp" "$_resp"
   return 1
+}
+
+# ------------------------------------------------------------- 面板下发指令
+#
+# 面板没有长连接，重启/关机指令是搭上报响应回来的：
+#   {"ok":true,...,"cmd":{"id":1794816804,"name":"reboot"}}
+# 执行前先用 /api/ack 回报状态，这样即使机器马上关机也能看到结果。
+# 只认白名单里的两个指令，其它一律忽略（防止服务端被改坏时变成万能命令通道）。
+
+ack_command() {
+  _id=$1
+  _res=$2
+  _body=$(printf '{"id":%s,"result":"%s"}' "$_id" "$_res")
+  if command -v curl >/dev/null 2>&1; then
+    curl -sS -o /dev/null -m 10 -X POST "$URL/api/ack" \
+      -H 'Content-Type: application/json' \
+      -H "Authorization: Bearer $TOKEN" \
+      -H "User-Agent: cfmon-agent/$VERSION" \
+      --data-binary "$_body" >/dev/null 2>&1 || true
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 10 -O /dev/null --header='Content-Type: application/json' \
+      --header="Authorization: Bearer $TOKEN" \
+      --post-data="$_body" "$URL/api/ack" >/dev/null 2>&1 || true
+  fi
+}
+
+run_command() {
+  _name=$1
+  _id=$2
+  case "$_name" in
+    reboot|poweroff) : ;;
+    *) return 0 ;;
+  esac
+
+  # 注意：函数里改的都是全局变量，_crc 这个名字不能和 post_report 的 _rc 撞车
+  _crc=0
+  _priv=""
+  if [ "$(id -u 2>/dev/null || printf '0')" != "0" ]; then
+    if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+      _priv="sudo -n"
+    else
+      warn "收到「$_name」指令，但没有 root 权限，已拒绝执行"
+      ack_command "$_id" "denied"
+      return 0
+    fi
+  fi
+
+  say "收到面板指令：$_name（#$_id），开始执行"
+  ack_command "$_id" "ok"
+  sleep 1 # 留一点时间让 ack 落库，机器随后就断了
+
+  if command -v shutdown >/dev/null 2>&1; then
+    if [ "$_name" = "reboot" ]; then
+      $_priv shutdown -r now "cfmon: reboot requested from panel" >/dev/null 2>&1 || _crc=$?
+    else
+      $_priv shutdown -h now "cfmon: poweroff requested from panel" >/dev/null 2>&1 || _crc=$?
+    fi
+  elif [ "$_name" = "reboot" ]; then
+    $_priv reboot >/dev/null 2>&1 || _crc=$?
+  else
+    $_priv poweroff >/dev/null 2>&1 || _crc=$?
+  fi
+
+  # 能走到这里说明 shutdown 返回了（正常情况它会一直阻塞到系统断开）
+  if [ "$_crc" -ne 0 ]; then
+    warn "执行「$_name」失败（exit $_crc），可能缺少权限或不在 systemd 环境里"
+    ack_command "$_id" "error"
+  else
+    warn "「$_name」已下发，但系统没有立刻断开，请检查权限或容器限制"
+  fi
+}
+
+handle_response() {
+  _file=$1
+  [ -s "$_file" ] || return 0
+  _line=$(tr -d '\r\n' <"$_file" | head -c 8192)
+  case "$_line" in
+    *'"cmd"'*) : ;;
+    *) return 0 ;;
+  esac
+
+  _cmd=$(printf '%s' "$_line" | sed -n 's/.*"name":"\([a-z]*\)".*/\1/p')
+  _cid=$(printf '%s' "$_line" | sed -n 's/.*"cmd":{[^}]*"id":\([0-9][0-9]*\).*/\1/p')
+  if [ -z "$_cmd" ] || [ -z "$_cid" ]; then return 0; fi
+  run_command "$_cmd" "$_cid"
 }
 
 # ---------------------------------------------------------------------- 入口

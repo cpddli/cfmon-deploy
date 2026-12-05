@@ -1,38 +1,33 @@
-# cfmon
+# cfmon · 服务器监控面板
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cpddli/cfmon-deploy)
-
-轻量服务器监控面板，跑在 Cloudflare Workers + D1 上，**不使用 Durable Object**。
+轻量服务器监控，跑在 **Cloudflare Workers + D1** 上，不用 Durable Objects —— 免费额度就能带 20 多台机器，不绑卡。
 
 ## 一键部署
 
-1. 点上面的按钮，用 Cloudflare 账号授权
-2. 仓库选 `cpddli/cfmon-deploy`，分支 `main`
-3. 提示绑定 D1 时，**新建一个**名为 `cfmon` 的数据库（或选已有的）
-4. 点 Deploy，等 1 分钟
-5. 打开分配到的 `*.workers.dev` 地址，**第一次进入会让你设置管理密码**
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/cpddli/cfmon-deploy)
 
-> 表结构会在第一次访问时自动创建，**不需要跑任何 SQL**，也不需要配置 secret。
+1. 点上面的按钮 → 授权 GitHub → 给项目起个名字
+2. 提示创建 D1 数据库时，新建一个名为 `cfmon` 的库
+3. Deploy 完成后，打开分配给你的 `*.workers.dev` 地址
+4. 第一次打开设置管理密码 → 「添加服务器」→ 把命令粘到 VPS 上执行
 
-如果部署时报「找不到数据库」之类的错误，说明流程没自动建库，手动来两步：
-在 Cloudflare 后台建一个 D1 数据库叫 `cfmon`，把它给你的 ID 填进 `wrangler.toml` 的 `database_id`，再部署一次。
-
-## 装到服务器上
-
-面板里点「添加服务器」，会给你一条命令，在 VPS 上以 root 执行即可：
-
-```bash
-curl -fsSL https://你的面板地址/agent/install.sh | sudo sh -s -- \
-  --url https://你的面板地址 --token 面板给的密钥
-```
-
-采集端是**零依赖的 shell 脚本**，不需要 python3，只需要 curl 或 wget。
+表结构会在第一次访问时自动创建，不用手动跑 SQL。
 
 ## 功能
 
-- 游客模式：不登录也能看状态，只有增删改需要登录
-- CPU / 内存 / 磁盘 / 网速 / 负载 / 运行时间，1 小时 / 6 小时 / 24 小时曲线
-- Telegram 告警：持续负载、离线、账单到期、循环计费
-- 拖动排序、深色主题、按名称/地区/系统搜索
+- 实时状态卡片：CPU / 内存 / 磁盘 / 网速 / 运行时长，拖拽排序，深浅主题
+- 1h / 6h / 24h 历史曲线
+- 游客模式（默认开启，只读不写）
+- Telegram 告警：CPU / 内存 / 网络持续高、离线、恢复上线、账单到期
+- 远程重启 / 关机（agent 主动拉取指令，无需长连接）
 
-完整文档见主仓库：https://github.com/cpddli/cfmon
+## 手动部署
+
+```bash
+npx wrangler d1 create cfmon   # 把输出的 database_id 填进 wrangler.toml
+npx wrangler deploy
+```
+
+## agent
+
+面板「添加服务器」会给出一条 `curl | sh` 命令，在 VPS 上以 root 执行即可（零依赖 shell 版；想用 Python 版加 `--agent py`）。

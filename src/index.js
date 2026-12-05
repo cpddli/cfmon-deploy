@@ -16,8 +16,8 @@
 const SESSION_COOKIE = 'cfmon_session';
 const SESSION_TTL = 7 * 86400; // 7 天
 const MAX_BODY = 64 * 1024;
-const SERVER_PATH = /^\/api\/servers\/([0-9a-zA-Z-]{8,40})(\/token)?$/;
-const SCHEMA_VERSION = '4';
+const SERVER_PATH = /^\/api\/servers\/([0-9a-zA-Z-]{8,40})(\/token|\/command)?$/;
+const SCHEMA_VERSION = '5';
 
 /* ---------------------------------------------------------------- 自动建表 */
 
@@ -37,7 +37,7 @@ const SCHEMA_DDL = [
      last_sample INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0,
      expires_at INTEGER NOT NULL DEFAULT 0, renew_cycle INTEGER NOT NULL DEFAULT 30,
      auto_renew INTEGER NOT NULL DEFAULT 0, price REAL NOT NULL DEFAULT 0,
-     alert_state TEXT NOT NULL DEFAULT '{}'
+     alert_state TEXT NOT NULL DEFAULT '{}', cmd_state TEXT NOT NULL DEFAULT '{}'
    )`,
   `CREATE TABLE IF NOT EXISTS samples (
      server_id TEXT NOT NULL, ts INTEGER NOT NULL,
@@ -60,6 +60,7 @@ const SCHEMA_COLUMNS = [
   ['auto_renew', 'INTEGER NOT NULL DEFAULT 0'],
   ['price', 'REAL NOT NULL DEFAULT 0'],
   ['alert_state', "TEXT NOT NULL DEFAULT '{}'"],
+  ['cmd_state', "TEXT NOT NULL DEFAULT '{}'"],
 ];
 
 let schemaReady = false;
@@ -320,6 +321,37 @@ function normalizeStats(body) {
   };
 }
 
+/* ------------------------------------------------------------------ 上报 */
+
+/**
+ * 远程电源控制（重启 / 关机）。
+ *
+ * 面板和 agent 之间没有长连接，所以指令不发推送、也不额外轮询：
+ * 管理员点按钮 -> 指令写进 servers.cmd_state.pending
+ *             -> agent 下次 POST /api/report 的响应里带上 {"cmd":{"id":…,"name":"reboot"}}
+ *             -> agent 执行前先 POST /api/ack 回报结果
+ * 正常情况下这一步不产生任何额外请求和写入。
+ */
+const POWER_CMDS = { reboot: '重启', poweroff: '关机' };
+const CMD_TTL = 120; // 指令最多在队列里等 120 秒（agent 默认 30 秒一轮）
+const CMD_QUIET = 600; // 重启/关机后 10 分钟内不发离线告警，避免自己吵自己
+
+/** 只把界面需要的字段吐出去，顺便剔除历史脏数据 */
+function cmdInfo(state) {
+  const s = state || {};
+  const pending = s.pending ? { name: String(s.pending.name || ''), at: num(s.pending.at) } : null;
+  const last = s.last
+    ? {
+        name: String(s.last.name || ''),
+        at: num(s.last.at),
+        result: String(s.last.result || '').slice(0, 40),
+        ack_at: num(s.last.ack_at),
+      }
+    : null;
+  if (!pending && !last) return null;
+  return { pending, last };
+}
+
 async function handleReport(request, env, ctx) {
   const auth = /^Bearer\s+([A-Za-z0-9_-]{16,128})$/.exec(request.headers.get('authorization') || '');
   if (!auth) return bad('缺少或非法的 Authorization: Bearer <token>', 401);
@@ -337,7 +369,7 @@ async function handleReport(request, env, ctx) {
 
   const tokenHash = await sha256Hex(auth[1]);
   const row = await env.DB.prepare(
-    'SELECT id, name, last_sample, last_seen, alert_state FROM servers WHERE token_hash = ?',
+    'SELECT id, name, last_sample, last_seen, alert_state, cmd_state FROM servers WHERE token_hash = ?',
   )
     .bind(tokenHash)
     .first();
@@ -347,6 +379,28 @@ async function handleReport(request, env, ctx) {
   const stats = normalizeStats(body);
   const sampleEvery = clamp(num(env.SAMPLE_INTERVAL, 60), 0, 86400);
   const dueSample = sampleEvery > 0 && now - num(row.last_sample) >= sampleEvery;
+
+  // 电源指令：搭这趟车下发，顺手把过期没送出去的作废
+  const cmdState = parseJson(row.cmd_state, {}) || {};
+  let deliver = null;
+  let cmdDirty = false;
+  if (cmdState.pending) {
+    const p = cmdState.pending;
+    const cfg = await cachedConfig(env); // 只有真要下发指令时才读配置
+    const alive = Boolean(cfg.power_enabled) && now - num(p.at) <= CMD_TTL;
+    if (alive) deliver = { id: num(p.id), name: String(p.name || '') };
+    cmdState.last = alive
+      ? { id: num(p.id), name: String(p.name || ''), at: num(p.at) }
+      : {
+          id: num(p.id),
+          name: String(p.name || ''),
+          at: num(p.at),
+          result: cfg.power_enabled ? 'expired' : 'disabled',
+          ack_at: now,
+        };
+    delete cmdState.pending;
+    cmdDirty = true;
+  }
 
   // 上线通知：首次接入 or 离线后恢复（在写库之前判断，用的是上一次的 last_seen）
   const offlineAfter = clamp(num(env.OFFLINE_AFTER, 90), 10, 86400);
@@ -398,6 +452,13 @@ async function handleReport(request, env, ctx) {
     );
   }
 
+  if (cmdDirty) {
+    statements.push(
+      env.DB.prepare('UPDATE servers SET cmd_state = ? WHERE id = ?')
+        .bind(JSON.stringify(cmdState), row.id),
+    );
+  }
+
   if (dueSample) {
     statements.push(
       env.DB.prepare(
@@ -438,7 +499,70 @@ async function handleReport(request, env, ctx) {
     ctx.waitUntil(prune(env).catch((error) => console.error('prune failed', error)));
   }
 
-  return json({ ok: true, ts: now, sampled: dueSample });
+  return json({ ok: true, ts: now, sampled: dueSample, cmd: deliver });
+}
+
+/** agent 执行完（或拒绝执行）电源指令后回报，只更新一次 JSON 字段 */
+async function handleAck(request, env) {
+  const auth = /^Bearer\s+([A-Za-z0-9_-]{16,128})$/.exec(request.headers.get('authorization') || '');
+  if (!auth) return bad('缺少或非法的 Authorization: Bearer <token>', 401);
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return bad('请求体不是合法 JSON');
+  }
+
+  const row = await env.DB.prepare('SELECT id, cmd_state FROM servers WHERE token_hash = ?')
+    .bind(await sha256Hex(auth[1]))
+    .first();
+  if (!row) return bad('服务器密钥无效（可能已在面板里重置或删除）', 401);
+
+  const id = Math.floor(num(body && body.id));
+  const result = String((body && body.result) || 'ok').slice(0, 40);
+  const state = parseJson(row.cmd_state, {}) || {};
+  if (!state.last || num(state.last.id) !== id) return json({ ok: true, ignored: true });
+
+  state.last.result = result;
+  state.last.ack_at = Math.floor(Date.now() / 1000);
+  await env.DB.prepare('UPDATE servers SET cmd_state = ? WHERE id = ?')
+    .bind(JSON.stringify(state), row.id)
+    .run();
+  return json({ ok: true });
+}
+
+/** 管理员下发重启 / 关机指令：只入队，等 agent 自己来取 */
+async function handleCommand(request, env, id) {
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return bad('请求体不是合法 JSON');
+  }
+
+  const name = String((body && body.cmd) || '');
+  if (!POWER_CMDS[name]) return bad('不支持的指令');
+
+  const cfg = await loadConfig(env);
+  if (!cfg.power_enabled) return bad('「重启 / 关机」已在通知设置里关闭', 403);
+
+  const row = await env.DB.prepare('SELECT id, cmd_state FROM servers WHERE id = ?').bind(id).first();
+  if (!row) return bad('服务器不存在', 404);
+
+  const now = Math.floor(Date.now() / 1000);
+  const state = parseJson(row.cmd_state, {}) || {};
+  if (state.pending && now - num(state.pending.at) <= CMD_TTL) {
+    return json({ error: '上一条指令还在排队，等 agent 回报后再试' }, 409);
+  }
+
+  state.pending = { id: now, name, at: now };
+  state.power_at = now; // 告警引擎用它压掉「自己重启导致的离线提醒」
+  await env.DB.prepare('UPDATE servers SET cmd_state = ? WHERE id = ?')
+    .bind(JSON.stringify(state), row.id)
+    .run();
+
+  return json({ ok: true, id: now, cmd: name, label: POWER_CMDS[name], ttl: CMD_TTL });
 }
 
 /* -------------------------------------------------------------- 查询 / 增删改 */
@@ -450,7 +574,7 @@ async function handleList(env, authed) {
   const { results } = await env.DB.prepare(
     `SELECT id, name, region, note, sort_order, hostname, os, arch, cpu_model, cpu_cores,
             kernel, agent, stats, last_seen, created_at,
-            expires_at, renew_cycle, auto_renew, price
+            expires_at, renew_cycle, auto_renew, price, cmd_state
        FROM servers
       ORDER BY sort_order ASC, name ASC`,
   ).all();
@@ -486,6 +610,8 @@ async function handleList(env, authed) {
       renew_cycle: authed ? num(row.renew_cycle, 30) : 0,
       auto_renew: authed ? num(row.auto_renew) : 0,
       price: authed ? num(row.price) : 0,
+      // 电源指令状态同样只给管理员
+      cmd: authed ? cmdInfo(parseJson(row.cmd_state, {})) : null,
     };
   });
 
@@ -552,11 +678,12 @@ const DEFAULT_CONFIG = {
   offline_enabled: 1,
   offline_minutes: 5,
   online_enabled: 1,
+  power_enabled: 1,
   cooldown_minutes: 60,
   billing_days: '7,3,1,0',
 };
 
-const BOOL_KEYS = ['cpu_enabled', 'mem_enabled', 'net_enabled', 'offline_enabled', 'online_enabled'];
+const BOOL_KEYS = ['cpu_enabled', 'mem_enabled', 'net_enabled', 'offline_enabled', 'online_enabled', 'power_enabled'];
 const NUM_KEYS = {
   cpu_pct: [1, 100],
   cpu_minutes: [3, 1440],
@@ -737,7 +864,7 @@ async function runAlerts(env, nowTs = Math.floor(Date.now() / 1000)) {
   const offlineAfter = clamp(num(env.OFFLINE_AFTER, 90), 10, 86400);
 
   const { results } = await env.DB.prepare(
-    `SELECT id, name, last_seen, expires_at, renew_cycle, auto_renew, alert_state FROM servers`,
+    `SELECT id, name, last_seen, expires_at, renew_cycle, auto_renew, alert_state, cmd_state FROM servers`,
   ).all();
 
   let sent = 0;
@@ -748,6 +875,10 @@ async function runAlerts(env, nowTs = Math.floor(Date.now() / 1000)) {
     const name = escapeHtml(row.name || '未命名');
     const lastSeen = num(row.last_seen);
     const online = lastSeen > 0 && nowTs - lastSeen <= offlineAfter;
+    // 刚在面板里点过重启/关机，掉线是预期的，别再推一条离线告警
+    const cmdState = parseJson(row.cmd_state, {}) || {};
+    const selfReboot =
+      num(cmdState.power_at) > 0 && nowTs - num(cmdState.power_at) < CMD_QUIET && nowTs >= num(cmdState.power_at);
     let dirty = false;
 
     const send = async (text) => {
@@ -758,7 +889,13 @@ async function runAlerts(env, nowTs = Math.floor(Date.now() / 1000)) {
     };
 
     /* 离线 */
-    if (cfg.offline_enabled && lastSeen > 0 && !online && coolingDown(state.offline, nowTs, cfg.cooldown_minutes)) {
+    if (
+      cfg.offline_enabled &&
+      !selfReboot &&
+      lastSeen > 0 &&
+      !online &&
+      coolingDown(state.offline, nowTs, cfg.cooldown_minutes)
+    ) {
       const mins = Math.round((nowTs - lastSeen) / 60);
       if (await send(`🔴 <b>${name}</b> 离线\n已经 ${mins} 分钟没有上报了。`)) {
         state.offline = nowTs;
@@ -1012,6 +1149,7 @@ async function route(request, env, url, path, ctx) {
   if (path === '/api/health') return json({ ok: true });
   // agent 用独立密钥鉴权，不走会话
   if (path === '/api/report' && method === 'POST') return handleReport(request, env, ctx);
+  if (path === '/api/ack' && method === 'POST') return handleAck(request, env);
 
   const authed = await isAuthed(request, env);
   const isPublic = publicViewEnabled(env);
@@ -1057,6 +1195,7 @@ async function route(request, env, url, path, ctx) {
   if (match) {
     const id = match[1];
     if (match[2] === '/token' && method === 'POST') return handleRotate(env, id);
+    if (match[2] === '/command' && method === 'POST') return handleCommand(request, env, id);
     if (!match[2]) {
       if (method === 'PATCH') return handlePatch(request, env, id);
       if (method === 'DELETE') return handleDelete(env, id);

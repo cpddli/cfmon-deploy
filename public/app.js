@@ -47,7 +47,6 @@ const el = {
   grid: $('#grid'),
   empty: $('#empty'),
   needLogin: $('#need-login'),
-  statClock: $('#stat-clock'),
   statOnline: $('#stat-online'),
   statRegion: $('#stat-region'),
   statTraffic: $('#stat-traffic'),
@@ -82,6 +81,7 @@ const el = {
   setOfflineOn: $('#set-offline-on'),
   setOfflineMin: $('#set-offline-min'),
   setOnlineOn: $('#set-online-on'),
+  setPowerOn: $('#set-power-on'),
   setCooldown: $('#set-cooldown'),
   setBillingDays: $('#set-billing-days'),
   toast: $('#toast'),
@@ -376,12 +376,6 @@ function renderStats() {
     : `共 ${total} 个服务器，${online.length} 个在线${state.authed && total > 1 ? ' · 拖动卡片可排序' : ''}`;
 }
 
-function tickClock() {
-  const d = new Date();
-  const p = (n) => String(n).padStart(2, '0');
-  el.statClock.textContent = `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
-}
-
 const setText = (node, field, value) => {
   const n = node.querySelector(`[data-f="${field}"]`);
   if (n) n.textContent = value;
@@ -471,9 +465,8 @@ function buildCard(server) {
         <div class="bar"><s data-f="disk.bar"></s></div>
         <div class="sub" data-f="disk.sub">—</div>
       </div>
-      <div class="row"><span class="k">总流量</span><span class="v" data-f="traffic">—</span></div>
       <div class="row"><span class="k">网络</span><span class="v" data-f="net">—</span></div>
-      <div class="row"><span class="k">运行时间</span><span class="v" data-f="uptime">—</span></div>
+      <div class="row"><span class="k">运行</span><span class="v" data-f="uptime">—</span></div>
     </div>`;
 
   // 拖动排序（只有登录后才有意义，游客的卡片不可拖）
@@ -547,7 +540,6 @@ function updateCard(node, server) {
     on ? `(${fmtBytes(disk.used)} / ${fmtBytes(disk.total)})` : '(—)',
     true,
   );
-  setText(node, 'traffic', on ? `↑ ${fmtBytes(net.tx_total)} ↓ ${fmtBytes(net.rx_total)}` : '—');
   setText(node, 'net', on ? `↑ ${fmtRate(net.tx_rate)} ↓ ${fmtRate(net.rx_rate)}` : '—');
   setText(node, 'uptime', on ? fmtUptime(stats.uptime) : `离线 · ${fmtAgo(server.last_seen)}`);
 }
@@ -689,6 +681,31 @@ function billBlock(server) {
     </div>`;
 }
 
+const CMD_LABEL = { reboot: '重启', poweroff: '关机' };
+const CMD_RESULT = {
+  ok: '已执行',
+  denied: '缺少 root 权限',
+  unsupported: 'agent 版本过旧',
+  expired: '未送达（agent 没上报）',
+  disabled: '功能已关闭',
+};
+
+/** 详情页底部那行指令状态：排队中 / 已下发 / 执行结果 */
+function cmdLine(server) {
+  const cmd = server.cmd;
+  if (!cmd) return '';
+  if (cmd.pending) {
+    return `<span class="cmd-hint">${CMD_LABEL[cmd.pending.name] || ''}指令已排队，等 agent 上报（≤30 秒）…</span>`;
+  }
+  const last = cmd.last;
+  if (!last) return '';
+  // 一天前的记录就别留在界面上了，历史数据本身也一天
+  if (Date.now() / 1000 - Number(last.at) > 86400) return '';
+  const hhmm = new Date(Number(last.at) * 1000).toTimeString().slice(0, 5);
+  const tail = last.result ? CMD_RESULT[last.result] || `执行失败（${last.result}）` : '已下发，等 agent 确认';
+  return `<span class="cmd-hint">${hhmm} ${CMD_LABEL[last.name] || last.name} · ${tail}</span>`;
+}
+
 function renderDetail() {
   const server = state.servers.find((s) => s.id === state.detailId);
   if (!server) {
@@ -725,16 +742,14 @@ function renderDetail() {
     </div>
 
     <div class="kv">
-      ${kv('系统', server.os || '—')}
+      ${kv('系统', [server.os, server.arch].filter(Boolean).join(' · ') || '—')}
       ${kv('内核', server.kernel || '—')}
-      ${kv('架构', server.arch || '—')}
       ${kv('CPU', server.cpu_model ? `${server.cpu_model} × ${server.cpu_cores}` : '—')}
       ${kv('运行时长', on ? fmtDuration(stats.uptime) : '—')}
       ${kv('进程 / 连接', `${stats.procs || 0} / ${stats.tcp || 0}`)}
       ${kv('内存', `${fmtBytes(stats.mem && stats.mem.used)} / ${fmtBytes(stats.mem && stats.mem.total)}`)}
       ${kv('磁盘', `${fmtBytes(stats.disk && stats.disk.used)} / ${fmtBytes(stats.disk && stats.disk.total)}`)}
       ${kv('累计流量', `↓${fmtBytes(net.rx_total)} ↑${fmtBytes(net.tx_total)}`)}
-      ${kv('agent', server.agent || '—')}
       ${server.expires_at ? kv('到期', `${fmtDay(server.expires_at)}${server.auto_renew ? ' · 循环计费' : ''}`) : ''}
     </div>
 
@@ -766,9 +781,16 @@ function renderDetail() {
     </div>
 
     <div class="detail-foot admin-only">
-      <button class="btn ghost danger" data-act="delete">删除</button>
-      <button class="btn ghost" data-act="rotate">重置密钥</button>
-      <button class="btn" data-act="rename">重命名</button>
+      <div class="power">
+        <button class="btn ghost" data-act="cmd-reboot" title="给 agent 下发重启指令">↻ 重启</button>
+        <button class="btn ghost danger" data-act="cmd-poweroff" title="给 agent 下发关机指令">⏻ 关机</button>
+        ${cmdLine(server)}
+      </div>
+      <div class="foot-right">
+        <button class="btn ghost danger" data-act="delete">删除</button>
+        <button class="btn ghost" data-act="rotate">重置密钥</button>
+        <button class="btn" data-act="rename">重命名</button>
+      </div>
     </div>`;
 
   el.detailBody.scrollTop = keepScroll;
@@ -812,8 +834,7 @@ function showInstall(server) {
       <div class="code"><span class="code-text">${esc(command)}</span><button class="copy">复制</button></div>
       <h3>2. 密钥（只显示这一次）</h3>
       <div class="code"><span class="code-text token">${esc(server.token)}</span><button class="copy">复制</button></div>
-      <p class="hint">脚本会安装 <code>/usr/local/bin/cfmon-agent</code> 并注册 systemd 服务 <code>cfmon-agent</code>；
-      查看日志：<code>journalctl -u cfmon-agent -f</code></p>
+      <p class="hint">脚本会安装 <code>/usr/local/bin/cfmon-agent</code> 并注册 systemd 服务 <code>cfmon-agent</code>，日志：<code>journalctl -u cfmon-agent -f</code></p>
     </div>`;
 }
 
@@ -881,6 +902,36 @@ async function rotateToken(server) {
   }
 }
 
+/** 下发重启 / 关机：指令进队列，agent 下次上报时取走执行 */
+async function issueCommand(server, cmd) {
+  if (!state.authed) {
+    showLogin();
+    return;
+  }
+  if (state.cmdBusy) return;
+  const label = CMD_LABEL[cmd] || cmd;
+  const extra =
+    cmd === 'poweroff'
+      ? '关机后这台机器会彻底断开，只能在服务商控制台或 IPMI 里再开机。'
+      : '机器会在指令送达后立刻重启，面板会短暂显示离线。';
+  if (!window.confirm(`确认${label}「${server.name}」？\n\n${extra}\n\n指令最多 30 秒后执行。`)) return;
+
+  state.cmdBusy = true;
+  try {
+    await api(`/api/servers/${server.id}/command`, { method: 'POST', body: { cmd } });
+    toast(`${label}指令已下发`);
+    await refresh();
+  } catch (error) {
+    if (error.status === 401) {
+      showLogin();
+      return;
+    }
+    toast(error.message, true);
+  } finally {
+    state.cmdBusy = false;
+  }
+}
+
 async function deleteServer(server) {
   if (!window.confirm(`删除「${server.name}」？历史数据会一并删除，且不可恢复。`)) return;
   try {
@@ -928,6 +979,7 @@ async function loadSettings() {
     el.setOfflineOn.checked = !!cfg.offline_enabled;
     el.setOfflineMin.value = cfg.offline_minutes;
     el.setOnlineOn.checked = cfg.online_enabled !== 0;
+    if (el.setPowerOn) el.setPowerOn.checked = cfg.power_enabled !== 0;
     el.setCooldown.value = cfg.cooldown_minutes;
     el.setBillingDays.value = cfg.billing_days;
   } catch (error) {
@@ -955,6 +1007,7 @@ async function saveSettings(silent) {
     offline_enabled: el.setOfflineOn.checked,
     offline_minutes: numOr(el.setOfflineMin.value, 5),
     online_enabled: el.setOnlineOn.checked,
+    power_enabled: el.setPowerOn ? el.setPowerOn.checked : true,
     cooldown_minutes: numOr(el.setCooldown.value, 60),
     billing_days: el.setBillingDays.value.trim(),
   };
@@ -1082,6 +1135,8 @@ el.detailBody.addEventListener('click', (event) => {
   if (action.dataset.act === 'rename') renameServer(server);
   if (action.dataset.act === 'rotate') rotateToken(server);
   if (action.dataset.act === 'delete') deleteServer(server);
+  if (action.dataset.act === 'cmd-reboot') issueCommand(server, 'reboot');
+  if (action.dataset.act === 'cmd-poweroff') issueCommand(server, 'poweroff');
   if (action.dataset.act === 'save-bill') saveBilling(server);
 });
 
@@ -1171,9 +1226,6 @@ $('#btn-logout').addEventListener('click', async () => {
     state.theme = 'light';
   }
   applyTheme();
-  tickClock();
-  setInterval(tickClock, 1000);
-
   if (state.needsSetup) {
     showSetup();
     return;

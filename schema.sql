@@ -36,7 +36,11 @@ CREATE TABLE IF NOT EXISTS servers (
   price       REAL    NOT NULL DEFAULT 0,  -- 价格（仅展示）
 
   -- 各类提醒上次发送时间，JSON：{"cpu":ts,"offline":ts,"bill":{"exp":..,"sent":[7,3]}}
-  alert_state TEXT NOT NULL DEFAULT '{}'
+  alert_state TEXT NOT NULL DEFAULT '{}',
+
+  -- 电源指令状态，JSON：{"pending":{id,name,at},"last":{id,name,at,result,ack_at},"power_at":ts}
+  -- 指令不是推送的，而是塞在这里、等 agent 下次上报时随响应取走
+  cmd_state   TEXT NOT NULL DEFAULT '{}'
 );
 
 -- 历史采样表：只存曲线需要的百分比和速率，行很小。
