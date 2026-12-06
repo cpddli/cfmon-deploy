@@ -1,6 +1,6 @@
 # cfmon · 服务器监控面板
 
-轻量服务器监控，跑在 **Cloudflare Workers + D1** 上，不用 Durable Objects —— 免费额度就能带 20 多台机器，不绑卡。
+轻量服务器监控，跑在 **Cloudflare Workers + D1** 上，不用 Durable Objects —— 免费额度就能带 60+ 台机器，不绑卡。
 
 ## 一键部署
 
@@ -21,6 +21,7 @@
 - Telegram 告警：CPU / 内存 / 网络持续高、离线、恢复上线、账单到期
 - 远程重启 / 关机（agent 主动拉取指令，无需长连接）
 - 免费额度统计：Workers / Pages / D1 / KV / R2 使用情况，每日 0 点可推送用量汇总
+- D1 写入合并：心跳+快照+采样一笔写入，写入量由 SAMPLE_INTERVAL 一个旋钮控制
 
 ## 手动部署
 

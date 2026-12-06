@@ -17,7 +17,7 @@ const SESSION_COOKIE = 'cfmon_session';
 const SESSION_TTL = 7 * 86400; // 7 天
 const MAX_BODY = 64 * 1024;
 const SERVER_PATH = /^\/api\/servers\/([0-9a-zA-Z-]{8,40})(\/token|\/command)?$/;
-const SCHEMA_VERSION = '5';
+const SCHEMA_VERSION = '6';
 
 /* ---------------------------------------------------------------- 自动建表 */
 
@@ -44,6 +44,7 @@ const SCHEMA_DDL = [
      cpu REAL NOT NULL DEFAULT 0, mem REAL NOT NULL DEFAULT 0, swap REAL NOT NULL DEFAULT 0,
      disk REAL NOT NULL DEFAULT 0, load1 REAL NOT NULL DEFAULT 0,
      rx REAL NOT NULL DEFAULT 0, tx REAL NOT NULL DEFAULT 0,
+     stats TEXT NOT NULL DEFAULT '{}',
      PRIMARY KEY (server_id, ts)
    ) WITHOUT ROWID`,
   'CREATE INDEX IF NOT EXISTS idx_samples_ts ON samples (ts)',
@@ -86,6 +87,13 @@ async function ensureSchema(env) {
     if (!have.has(name)) {
       await env.DB.prepare(`ALTER TABLE servers ADD COLUMN ${name} ${type}`).run();
     }
+  }
+
+  // samples 表在 v1.7.4 加了一列 stats（承载完整快照，合并掉 servers 的每报写入）
+  const sinfo = await env.DB.prepare('PRAGMA table_info(samples)').all();
+  const shave = new Set((sinfo.results || []).map((r) => r.name));
+  if (!shave.has('stats')) {
+    await env.DB.prepare("ALTER TABLE samples ADD COLUMN stats TEXT NOT NULL DEFAULT '{}'").run();
   }
 
   await env.DB.prepare(
@@ -369,7 +377,7 @@ async function handleReport(request, env, ctx) {
 
   const tokenHash = await sha256Hex(auth[1]);
   const row = await env.DB.prepare(
-    'SELECT id, name, last_sample, last_seen, alert_state, cmd_state FROM servers WHERE token_hash = ?',
+    'SELECT id, name, alert_state, cmd_state FROM servers WHERE token_hash = ?',
   )
     .bind(tokenHash)
     .first();
@@ -377,8 +385,18 @@ async function handleReport(request, env, ctx) {
 
   const now = Math.floor(Date.now() / 1000);
   const stats = normalizeStats(body);
-  const sampleEvery = clamp(num(env.SAMPLE_INTERVAL, 60), 0, 86400);
-  const dueSample = sampleEvery > 0 && now - num(row.last_sample) >= sampleEvery;
+  const sampleEvery = clamp(num(env.SAMPLE_INTERVAL, 60), 30, 86400);
+  const offlineAfter = clamp(num(env.OFFLINE_AFTER, 90), 10, 86400);
+
+  // 上一次心跳 = samples 表里这台机器最新的 ts。只多一次索引查找，省掉每次上报都写 servers。
+  const prevRow = await env.DB.prepare('SELECT MAX(ts) AS ts FROM samples WHERE server_id = ?')
+    .bind(row.id)
+    .first();
+  const prevSeen = num(prevRow && prevRow.ts);
+  const isFirstContact = prevSeen === 0;
+  const wasOffline = prevSeen > 0 && now - prevSeen > offlineAfter;
+  // 采样到点才写；刚恢复上线时立刻写一次，让面板马上变回在线
+  const dueSample = wasOffline || now - prevSeen >= sampleEvery;
 
   // 电源指令：搭这趟车下发，顺手把过期没送出去的作废
   const cmdState = parseJson(row.cmd_state, {}) || {};
@@ -402,11 +420,7 @@ async function handleReport(request, env, ctx) {
     cmdDirty = true;
   }
 
-  // 上线通知：首次接入 or 离线后恢复（在写库之前判断，用的是上一次的 last_seen）
-  const offlineAfter = clamp(num(env.OFFLINE_AFTER, 90), 10, 86400);
-  const prevSeen = num(row.last_seen);
-  const isFirstContact = prevSeen === 0;
-  const wasOffline = prevSeen > 0 && now - prevSeen > offlineAfter;
+  // 上线通知：首次接入 or 离线后恢复（判断用上一次心跳 prevSeen）
   const alertState = parseJson(row.alert_state, {}) || {};
   let notifyOnline = null; // 'new' | 'back'
 
@@ -424,26 +438,38 @@ async function handleReport(request, env, ctx) {
     }
   }
 
-  const statements = [
-    env.DB.prepare(
-      `UPDATE servers
-          SET hostname = ?, os = ?, arch = ?, cpu_model = ?, cpu_cores = ?,
-              kernel = ?, agent = ?, stats = ?, last_seen = ?, last_sample = ?
-        WHERE id = ?`,
-    ).bind(
-      String(body.hostname || '').slice(0, 128),
-      String(body.os || '').slice(0, 128),
-      String(body.arch || '').slice(0, 32),
-      String(body.cpu_model || '').slice(0, 160),
-      Math.max(0, num(body.cpu_cores)),
-      String(body.kernel || '').slice(0, 96),
-      String(body.agent || '').slice(0, 32),
-      JSON.stringify(stats),
-      now,
-      dueSample ? now : num(row.last_sample),
-      row.id,
-    ),
-  ];
+  // 完整快照：静态信息 + 动态指标都塞进这一次写，samples 一行就是唯一事实源
+  const snapshot = {
+    hostname: String(body.hostname || '').slice(0, 128),
+    os: String(body.os || '').slice(0, 128),
+    arch: String(body.arch || '').slice(0, 32),
+    kernel: String(body.kernel || '').slice(0, 96),
+    cpu_model: String(body.cpu_model || '').slice(0, 160),
+    cpu_cores: Math.max(0, num(body.cpu_cores)),
+    agent: String(body.agent || '').slice(0, 32),
+    ...stats,
+  };
+
+  const statements = [];
+  if (dueSample) {
+    statements.push(
+      env.DB.prepare(
+        `INSERT OR REPLACE INTO samples (server_id, ts, cpu, mem, swap, disk, load1, rx, tx, stats)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        row.id,
+        now,
+        stats.cpu,
+        stats.mem.pct,
+        stats.swap.pct,
+        stats.disk.pct,
+        stats.load[0],
+        stats.net.rx_rate,
+        stats.net.tx_rate,
+        JSON.stringify(snapshot),
+      ),
+    );
+  }
 
   if (notifyOnline) {
     statements.push(
@@ -459,26 +485,7 @@ async function handleReport(request, env, ctx) {
     );
   }
 
-  if (dueSample) {
-    statements.push(
-      env.DB.prepare(
-        `INSERT OR REPLACE INTO samples (server_id, ts, cpu, mem, swap, disk, load1, rx, tx)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).bind(
-        row.id,
-        now,
-        stats.cpu,
-        stats.mem.pct,
-        stats.swap.pct,
-        stats.disk.pct,
-        stats.load[0],
-        stats.net.rx_rate,
-        stats.net.tx_rate,
-      ),
-    );
-  }
-
-  await env.DB.batch(statements);
+  if (statements.length) await env.DB.batch(statements);
 
   // 上线通知（走 waitUntil，不拖慢 agent 的响应）
   if (notifyOnline) {
@@ -571,12 +578,15 @@ async function handleList(env, authed) {
   const now = Math.floor(Date.now() / 1000);
   const offlineAfter = clamp(num(env.OFFLINE_AFTER, 90), 10, 86400);
 
+  // 服务器静态信息 + 最新一条采样（快照/心跳都从 samples 里取）
   const { results } = await env.DB.prepare(
-    `SELECT id, name, region, note, sort_order, hostname, os, arch, cpu_model, cpu_cores,
-            kernel, agent, stats, last_seen, created_at,
-            expires_at, renew_cycle, auto_renew, price, cmd_state
-       FROM servers
-      ORDER BY sort_order ASC, name ASC`,
+    `SELECT s.id, s.name, s.region, s.note, s.sort_order, s.created_at,
+            s.expires_at, s.renew_cycle, s.auto_renew, s.price, s.cmd_state,
+            sm.ts AS last_seen, sm.stats AS stats
+       FROM servers s
+       LEFT JOIN samples sm ON sm.server_id = s.id
+         AND sm.ts = (SELECT MAX(ts) FROM samples WHERE server_id = s.id)
+      ORDER BY s.sort_order ASC, s.name ASC`,
   ).all();
 
   const servers = (results || []).map((row) => {
@@ -587,6 +597,9 @@ async function handleList(env, authed) {
       stats = {};
     }
     const lastSeen = num(row.last_seen);
+    const hostname = String(stats.hostname || '');
+    // 游客看不到主机名，快照里的副本也要一并抹掉
+    if (!authed) stats.hostname = '';
     return {
       id: row.id,
       name: row.name,
@@ -594,13 +607,13 @@ async function handleList(env, authed) {
       // 备注常写机房、到期日、价格；主机名偏内部信息 —— 都不对游客展示
       note: authed ? row.note : '',
       sort_order: row.sort_order,
-      hostname: authed ? row.hostname : '',
-      os: row.os,
-      arch: row.arch,
-      cpu_model: row.cpu_model,
-      cpu_cores: row.cpu_cores,
-      kernel: row.kernel,
-      agent: row.agent,
+      hostname: authed ? hostname : '',
+      os: String(stats.os || ''),
+      arch: String(stats.arch || ''),
+      cpu_model: String(stats.cpu_model || ''),
+      cpu_cores: num(stats.cpu_cores),
+      kernel: String(stats.kernel || ''),
+      agent: String(stats.agent || ''),
       stats,
       last_seen: lastSeen,
       online: lastSeen > 0 && now - lastSeen <= offlineAfter,
@@ -1242,7 +1255,9 @@ async function runAlerts(env, nowTs = Math.floor(Date.now() / 1000)) {
   const offlineAfter = clamp(num(env.OFFLINE_AFTER, 90), 10, 86400);
 
   const { results } = await env.DB.prepare(
-    `SELECT id, name, last_seen, expires_at, renew_cycle, auto_renew, alert_state, cmd_state FROM servers`,
+    `SELECT s.id, s.name, s.expires_at, s.renew_cycle, s.auto_renew, s.alert_state, s.cmd_state,
+            (SELECT MAX(ts) FROM samples WHERE server_id = s.id) AS last_seen
+       FROM servers s`,
   ).all();
 
   let sent = 0;

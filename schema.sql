@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS samples (
   load1     REAL    NOT NULL DEFAULT 0,
   rx        REAL    NOT NULL DEFAULT 0,   -- 下行 B/s
   tx        REAL    NOT NULL DEFAULT 0,   -- 上行 B/s
+  stats     TEXT    NOT NULL DEFAULT '{}',-- 完整快照（静态信息 + 动态指标）
   PRIMARY KEY (server_id, ts)
 ) WITHOUT ROWID;
 

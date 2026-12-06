@@ -8,7 +8,7 @@ directory = "./public"
 binding = "ASSETS"
 
 [vars]
-OFFLINE_AFTER = "90"
+OFFLINE_AFTER = "180"
 SAMPLE_INTERVAL = "60"
 RETENTION_DAYS = "1"
 

@@ -53,6 +53,15 @@ const env = {
   SAMPLE_INTERVAL: '60',
   RETENTION_DAYS: '1',
 };
+
+/** 把某台机器的「最后心跳」改成指定时间：直接操作 samples（心跳已并入 samples） */
+const setLastSeen = (id, ts) => {
+  db.prepare('DELETE FROM samples WHERE server_id = ?').run(id);
+  db.prepare(
+    "INSERT INTO samples (server_id, ts, cpu, mem, swap, disk, load1, rx, tx, stats) VALUES (?,?,0,0,0,0,0,0,0,'{}')",
+  ).run(id, ts);
+};
+
 const pendingTasks = [];
 const ctx = { waitUntil: (p) => pendingTasks.push(p) };
 /** 等 waitUntil 里挂的后台任务跑完（上线通知就是走这条路径） */
@@ -329,15 +338,19 @@ const payload = {
 
 /* 10. 上报篡改字段不会越界 */
 {
+  const c = await call('/api/servers', { method: 'POST', body: { name: 'clamp-test' } });
+  const tk = c.data.token;
   const r = await call('/api/report', {
     method: 'POST',
-    token,
+    token: tk,
     body: { ...payload, cpu: 5000, mem: { total: 0, used: 1 } },
   });
   assert.equal(r.status, 200);
   const list = await call('/api/servers');
-  assert.equal(list.data.servers[0].stats.cpu, 100);
-  assert.equal(list.data.servers[0].stats.mem.pct, 0);
+  const s = list.data.servers.find((x) => x.id === c.data.id);
+  assert.equal(s.stats.cpu, 100);
+  assert.equal(s.stats.mem.pct, 0);
+  await call(`/api/servers/${c.data.id}`, { method: 'DELETE' });
   ok('异常数值被夹紧到合法区间');
 }
 
@@ -379,10 +392,7 @@ const payload = {
 
 /* 14. 离线判定 */
 {
-  DB.prepare('UPDATE servers SET last_seen = ? WHERE id = ?').bind(
-    Math.floor(Date.now() / 1000) - 3600,
-    serverId,
-  ).execSync();
+  setLastSeen(serverId, Math.floor(Date.now() / 1000) - 3600);
   const r = await call('/api/servers');
   assert.equal(r.data.servers[0].online, false);
   ok('超过 OFFLINE_AFTER 判定为离线');
@@ -447,7 +457,6 @@ const runCron = async () => {
     'INSERT OR REPLACE INTO samples (server_id, ts, cpu, mem, swap, disk, load1, rx, tx) VALUES (?,?,?,?,?,?,?,?,?)',
   );
   for (let i = 0; i < 6; i += 1) ins.run(id, now - i * 60, 95, 50, 0, 30, 0, 100, 100);
-  db.prepare('UPDATE servers SET last_seen = ? WHERE id = ?').run(now, id);
 
   const before = tgCalls.length;
   await runCron();
@@ -570,10 +579,7 @@ const runCron = async () => {
   assert.equal(tgCalls.length, b2, '连续上报不该重复通知');
 
   // 模拟离线一小时后恢复
-  db.prepare('UPDATE servers SET last_seen = ? WHERE id = ?').run(
-    Math.floor(Date.now() / 1000) - 3600,
-    created.data.id,
-  );
+  setLastSeen(created.data.id, Math.floor(Date.now() / 1000) - 3600);
   const b3 = tgCalls.length;
   await call('/api/report', { method: 'POST', body, token: token2 });
   await flush();
@@ -581,10 +587,7 @@ const runCron = async () => {
   assert.ok(tgCalls[b3].text.includes('恢复上线'), tgCalls[b3].text);
 
   // 冷却期内再次掉线恢复 → 不重复
-  db.prepare('UPDATE servers SET last_seen = ? WHERE id = ?').run(
-    Math.floor(Date.now() / 1000) - 3600,
-    created.data.id,
-  );
+  setLastSeen(created.data.id, Math.floor(Date.now() / 1000) - 3600);
   const b4 = tgCalls.length;
   await call('/api/report', { method: 'POST', body, token: token2 });
   await flush();
@@ -670,7 +673,7 @@ const runCron = async () => {
   assert.equal(row.cmd.last.result, 'expired', '过期应记为 expired');
 
   // 刚点过关机、机器随即掉线 → 不推离线告警
-  db.prepare('UPDATE servers SET last_seen = ? WHERE id = ?').run(Math.floor(Date.now() / 1000) - 600, id);
+  setLastSeen(id, Math.floor(Date.now() / 1000) - 600);
   const before = tgCalls.length;
   await runCron();
   assert.equal(tgCalls.length, before, '刚从面板下过关机，离线告警应被静默');
